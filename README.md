@@ -1,2 +1,107 @@
-# horn
-linux optimization tool
+# Horn
+
+A free performance tuner for Linux: kernel, CPU, memory, storage, GPU, network and input.
+Every change can be undone. No account, no ads, no telemetry, no paid tier.
+
+![Horn's Background page](docs/screenshot.png)
+
+## Install
+
+| System | Command |
+|---|---|
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.0-1-any.pkg.tar.zst` |
+| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.0_all.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.0-1.noarch.rpm` |
+| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.0-1.noarch.rpm` |
+| Any, no install | `chmod +x Horn-1.0.0-x86_64.AppImage`, then run it |
+| Any, from source | unpack `horn-1.0.0.tar.gz`, then `./install.sh` |
+
+Horn needs Python 3.9+, GTK 4.12+, PyGObject and polkit. Packages install them for you.
+The AppImage is small because it uses the Python and GTK already on your system, so they must be there.
+It also cannot use "Keep after reboot"; install a package for that.
+
+Optional tools: `scxctl` (LAVD scheduler), `iw` (Wi-Fi), `ethtool` (wired network), `nvidia-smi` (NVIDIA).
+
+## Use
+
+Open Horn, pick a profile or single tweaks, and press Apply.
+
+- **Safe**: no real downside.
+- **Gaming**: Safe plus tweaks that cost battery, heat or a small feature.
+- **Extreme**: everything. Hot, and it can make a laptop slower through throttling. Also turns off printing.
+
+The same from a terminal:
+
+```
+horn list                    every tweak and its state
+horn plan gaming             show what would be written, change nothing
+sudo horn on gaming          system tweaks
+horn on gaming               desktop tweaks (mouse, animations, indexing), no sudo
+sudo horn off usb-poll       revert one tweak
+sudo horn reset; horn reset  revert everything
+sudo horn persist on         apply again at every boot
+horn measure                 measure wake-up latency
+```
+
+Horn saves each original value before it changes anything: `/var/lib/horn/state.json` for the system,
+`~/.local/state/horn/state.json` for the desktop. Without "Keep after reboot", kernel settings go back by
+themselves at the next boot. Services, policy files, desktop settings and the debounce rule stay until you revert them.
+
+### Games
+
+The Games page starts games with CPU and disk priority, exact timers and a large shader cache.
+For Steam, put this in a game's launch options:
+
+```
+horn run -- %command%
+```
+
+Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only) and `--pause NAME`, which freezes one of
+your programs until the game ends.
+
+### Mouse debounce
+
+libinput filters button events that arrive within 25 ms of the last one. That can swallow very fast clicks even
+when the mouse's own debounce is 0 ms. "Mouse debounce off" adds a `ModelBouncingKeys=1` rule for all mice to
+`/etc/libinput/local-overrides.quirks`. Log out and back in, then check with the Click test page.
+
+It cannot bypass filtering inside the mouse. If one slow click starts to count as two, the switch is worn: turn it off.
+
+| Purpose | In Horn |
+|---|---|
+| Maximum power mode | Performance governor, Turbo boost on, Hold maximum clock, No deep idle states |
+| Timer resolution | Exact timers for games started through Horn |
+| Message-signalled interrupts | Nothing to do: Linux uses them by default |
+| Raw mouse input | Raw mouse movement, Mouse debounce off, Fastest USB polling |
+| Network and Nagle's algorithm | BBR, Faster TCP, Larger network buffers, three network card tweaks, No Wi-Fi sleep |
+| NVIDIA | NVIDIA at full power limit, shorter frame queue in `horn run` |
+| Presentation delay | `horn run --no-vsync` |
+| Storage and memory | the Storage and Memory pages |
+| Background activity | the Background page and Startup apps |
+| Ads and tracking | the Privacy page |
+| Game priority | the Games page, LAVD gaming scheduler |
+| CPU mitigations | shown under Boot flags, never applied for you |
+| Per-game settings presets, DNS switching | not included |
+
+## Good to know
+
+- Other tools such as TLP, TuneD and power-profiles-daemon can overwrite Horn's CPU settings.
+- `mitigations=off` and `init_on_alloc=0` remove real security protections.
+- Many distributions already set some of these values. Horn says so on each tweak, and then turning it on gains nothing.
+- The NVIDIA and AMD tweaks have not been tested on real cards yet.
+
+## Remove
+
+Run `horn reset` as your user first, for the desktop tweaks. Then remove the package, or run
+`./install.sh --uninstall`. Both revert the system tweaks.
+
+## Build and test
+
+```
+python3 -m unittest      tests on a fake system tree, no root needed
+packaging/build.sh       all packages, into dist/
+```
+
+## License
+
+[MIT](LICENSE)

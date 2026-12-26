@@ -1,0 +1,182 @@
+"""Runs the engine on a fake system tree. Needs no root and never touches the real system."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import horn
+
+CPU0 = "/sys/devices/system/cpu/cpufreq/policy0/"
+FILES = {
+    "/proc/sys/kernel/random/boot_id": "boot-1",
+    "/proc/swaps": "Filename Type Size Used Priority\n/dev/zram0 partition 1 0 100\n",
+    "/proc/sys/vm/swappiness": "60",
+    "/proc/sys/vm/page-cluster": "3",
+    "/proc/sys/vm/max_map_count": "2000000",
+    "/proc/sys/vm/dirty_bytes": "0",
+    "/proc/sys/vm/dirty_ratio": "20",
+    "/proc/sys/vm/dirty_background_bytes": "0",
+    "/proc/sys/vm/dirty_background_ratio": "10",
+    CPU0 + "scaling_governor": "powersave",
+    CPU0 + "scaling_available_governors": "performance powersave",
+    CPU0 + "energy_performance_preference": "balance_power",
+    CPU0 + "energy_performance_available_preferences": "default performance balance_power",
+    "/sys/block/nvme0n1/device/x": "",
+    "/sys/block/nvme0n1/queue/scheduler": "none [bfq] kyber",
+    "/sys/block/loop0/queue/scheduler": "none [bfq] kyber",
+}
+
+
+class HornTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(horn, "ROOT", tmp.name)
+        patch.start()
+        self.addCleanup(patch.stop)
+        for path, text in FILES.items():
+            self.put(path, text)
+
+    def put(self, path, text):
+        file = Path(horn.ROOT + path)
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def get(self, path):
+        return Path(horn.ROOT + path).read_text()
+
+    def test_every_supported_tweak_applies_and_reverts(self):
+        ids = [t.id for t in horn.TWEAKS if t.id != "writeback" and horn.targets(t)]
+        self.assertIn("cpu-performance", ids)
+        self.assertEqual(horn.change(ids, exact=True), {})
+        self.assertEqual(self.get(CPU0 + "scaling_governor"), "performance")
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "150")
+        self.assertEqual(self.get("/sys/block/nvme0n1/queue/scheduler"), "none")
+        self.assertEqual(self.get("/sys/block/loop0/queue/scheduler"), "none [bfq] kyber")
+        self.assertEqual(horn.change([], exact=True), {})
+        self.assertEqual(self.get(CPU0 + "scaling_governor"), "powersave")
+        self.assertEqual(self.get(CPU0 + "energy_performance_preference"), "balance_power")
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
+        self.assertEqual(self.get("/sys/block/nvme0n1/queue/scheduler"), "bfq")
+        self.assertEqual(horn.load()["saved"], {})
+
+    def test_reapplying_keeps_first_original(self):
+        horn.change(["swap"], exact=False)
+        horn.change(["swap"], exact=False)
+        horn.change([], exact=True)
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
+
+    def test_never_lowers_a_limit(self):
+        horn.change(["max-maps"], exact=True)
+        self.assertEqual(self.get("/proc/sys/vm/max_map_count"), "2000000")
+
+    def test_dirty_limits_restore_the_ratio_not_a_zero(self):
+        horn.change(["writeback"], exact=True)
+        self.put("/proc/sys/vm/dirty_ratio", "0")  # what the real kernel does
+        self.put("/proc/sys/vm/dirty_background_ratio", "0")
+        horn.change([], exact=True)
+        self.assertEqual(self.get("/proc/sys/vm/dirty_ratio"), "20")
+        self.assertEqual(self.get("/proc/sys/vm/dirty_background_ratio"), "10")
+        self.assertNotEqual(self.get("/proc/sys/vm/dirty_bytes"), "0")
+
+    def test_policy_file_never_replaces_someone_elses(self):
+        path = "/etc/firefox/policies/policies.json"
+        with mock.patch.object(horn, "has_tool", lambda name: name == "firefox"):
+            self.put(path, "{}")
+            self.assertIn("browser-telemetry", horn.change(["browser-telemetry"], exact=True))
+            self.assertEqual(self.get(path), "{}")
+            Path(horn.ROOT + path).unlink()
+            self.assertEqual(horn.change(["browser-telemetry"], exact=True), {})
+            self.assertIn("DisableTelemetry", self.get(path))
+            self.put("/proc/sys/kernel/random/boot_id", "boot-2")  # files survive a reboot
+            horn.change([], exact=True)
+        self.assertFalse(Path(horn.ROOT + path).exists())
+
+    def test_user_and_system_state_are_separate(self):
+        store = {"kconf:kdeglobals|KDE|AnimationDurationFactor": "0.5"}
+        with mock.patch.dict(horn.READERS, kconf=lambda n: store["kconf:" + n]), \
+             mock.patch.dict(horn.WRITERS, kconf=lambda n, v: store.update({"kconf:" + n: v})), \
+             mock.patch.object(horn, "has_tool", lambda name: name == "kwriteconfig6"), \
+             mock.patch.dict("os.environ", XDG_CURRENT_DESKTOP="KDE"):
+            horn.change(["animations", "swap"], True, "user")
+            self.assertEqual(list(store.values()), ["0"])
+            self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
+            horn.change([], True, "system")
+            self.assertEqual(list(horn.load("user")["saved"]), ["animations"])
+            horn.change([], True, "user")
+        self.assertEqual(list(store.values()), ["0.5"])
+
+    def test_startup_apps_switch_off_and_back(self):
+        mine, system = horn.autostart_dirs()
+        self.put("/etc/xdg/autostart/tray.desktop", "[Desktop Entry]\nName=Tray\n")
+        self.put("/etc/xdg/autostart/org.kde.plasmashell.desktop", "[Desktop Entry]\nName=P\n")
+        mine.mkdir(parents=True)
+        own = "[Desktop Entry]\nName=Chat\nExec=chat\n"
+        (mine / "chat.desktop").write_text(own)
+        for name in ("tray.desktop", "chat.desktop"):
+            horn.set_startup(name, False)
+        self.assertEqual(horn.startup_apps(),
+                         [("chat.desktop", "Chat", False), ("tray.desktop", "Tray", False)])
+        for name in ("tray.desktop", "chat.desktop"):
+            horn.set_startup(name, True)
+        self.assertEqual((mine / "chat.desktop").read_text(), own)
+        self.assertFalse((mine / "tray.desktop").exists())
+
+    def test_cpu_list(self):
+        self.assertEqual(horn.cpu_list("0-2,8\n"), {0, 1, 2, 8})
+
+    def test_debounce_keeps_other_quirks(self):
+        mine = "[My mouse]\nMatchName=Thing\nModelBouncingKeys=1"  # no final newline
+        self.put(horn.QUIRKS, mine)
+        horn.change(["debounce"], exact=True)
+        horn.change(["debounce"], exact=True)
+        text = self.get(horn.QUIRKS)
+        self.assertTrue(text.startswith(mine + "\n# >>> horn"))
+        self.assertEqual(text.count("MatchUdevType=mouse"), 1)
+        horn.change([], exact=True)
+        self.assertEqual(self.get(horn.QUIRKS), mine + "\n")
+
+    def test_debounce_file_removed_when_only_ours(self):
+        horn.change(["debounce"], exact=True)
+        horn.change([], exact=True)
+        self.assertFalse(Path(horn.ROOT + horn.QUIRKS).exists())
+
+    def test_reboot(self):
+        horn.change(["swap", "debounce"], exact=True)
+        self.put("/proc/sys/kernel/random/boot_id", "boot-2")
+        self.put("/proc/sys/vm/swappiness", "80")
+        state = horn.load()
+        self.assertEqual(list(state["saved"]), ["debounce"])
+        self.assertEqual(horn.change(state["wanted"], exact=False), {})
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "150")
+        horn.change([], exact=True)
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "80")
+        self.assertFalse(Path(horn.ROOT + horn.QUIRKS).exists())
+
+    def test_failed_write_is_reported_and_failed_revert_is_kept(self):
+        real = horn.write
+
+        def broken(path, value):
+            if path.endswith("swappiness"):
+                raise OSError("denied")
+            real(path, value)
+        with mock.patch.object(horn, "write", broken):
+            self.assertIn("denied", horn.change(["swap"], exact=True)["swap"][0])
+        horn.change(["swap"], exact=True)
+        with mock.patch.object(horn, "write", broken):
+            self.assertIn("swap", horn.change([], exact=True))
+        self.assertIn("swap", horn.load()["saved"])
+        self.assertEqual(horn.change([], exact=True), {})
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
+
+    def test_no_two_tweaks_write_the_same_knob(self):
+        seen = {}
+        with mock.patch.object(horn, "ROOT", ""):  # read-only look at the real machine
+            for t in horn.TWEAKS:
+                for path, _ in horn.targets(t):
+                    self.assertNotIn(path, seen, f"{t.id} and {seen.get(path)}")
+                    seen[path] = t.id
+
+
+if __name__ == "__main__":
+    unittest.main()
