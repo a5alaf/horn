@@ -3,6 +3,7 @@ import os
 import shlex
 import subprocess
 import threading
+from pathlib import Path
 
 import gi
 gi.require_version("Gdk", "4.0")
@@ -16,6 +17,7 @@ CSS = """
 window { background: #14181b; color: #e9e4d8; }
 headerbar, .foot { background: #1b2125; color: #e9e4d8; box-shadow: none; }
 .foot { padding: 12px 18px; }
+.side { background: #1b2125; }
 .nav { background: #1b2125; padding: 8px; }
 .nav row { background: none; border-radius: 8px; padding: 9px 14px; color: #b9b8b0; }
 .nav row:selected { background: #e3a13a; color: #14181b; font-weight: 700; }
@@ -32,6 +34,9 @@ headerbar, .foot { background: #1b2125; color: #e9e4d8; box-shadow: none; }
 button { background: #2b343a; color: #e9e4d8; border: none; padding: 6px 14px; box-shadow: none; text-shadow: none; }
 button:hover { background: #374249; }
 button.go { background: #e3a13a; color: #14181b; font-weight: 700; }
+.bugs { background: none; color: #6fdc97; font-weight: 700; padding: 8px 12px; }
+.bugs:hover { background: #24483d; }
+.hint { color: #a9aaa3; font-size: 12px; }
 button:disabled { opacity: 0.45; }
 windowcontrols button, windowcontrols button:hover { background: none; padding: 4px; }
 windowcontrols button image { color: #e9e4d8; background: #2b343a; }
@@ -101,9 +106,25 @@ class Window(Gtk.ApplicationWindow):
         foot = box(False, 14, self.status, self.keep, self.go)
         foot.add_css_class("foot")
 
-        self.set_child(box(True, 0, box(False, 0, self.nav, self.stack), foot))
+        self.nav.set_vexpand(True)
+        side = box(True, 0, self.nav, self.bug_link())
+        side.add_css_class("side")
+        self.set_child(box(True, 0, box(False, 0, side, self.stack), foot))
         self.nav.select_row(self.nav.get_row_at_index(0))
         self.refresh()
+
+    def bug_link(self):
+        icon = Gtk.Image.new_from_file(str(Path(__file__).with_name("bug.png")))
+        icon.set_pixel_size(24)
+        link = Gtk.Button(child=box(False, 8, icon, label("Report Bugs", wrap=False)),
+                          tooltip_text=horn.BUGS_URL)
+        link.add_css_class("bugs")
+        link.connect("clicked", lambda *_: Gtk.UriLauncher(uri=horn.BUGS_URL).launch(self))
+        hint = label("Found a bug?\nReport it here on GitHub.", "hint", wrap=False, margin_start=12)
+        out = box(True, 4, link, hint)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(out, f"set_margin_{side}")(10)
+        return out
 
     def add_page(self, title, cards):
         page = box(True, 10, label(title, "heading"), *cards)

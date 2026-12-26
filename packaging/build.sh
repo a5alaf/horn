@@ -16,7 +16,7 @@ python3 -m unittest -q
 
 echo "== tar.gz"
 tar czf "$TARBALL" --owner=0 --group=0 --transform "s|^|horn-$VERSION/|" \
-    horn.py horn_gui.py test_horn.py install.sh LICENSE README.md docs packaging
+    horn.py horn_gui.py bug.png test_horn.py install.sh LICENSE README.md docs packaging
 
 stage() { DESTDIR=$1 PREFIX=/usr ./install.sh; }
 
@@ -35,6 +35,7 @@ Architecture: all
 Installed-Size: $(du -sk "$WORK/deb" | cut -f1)
 Depends: python3 (>= 3.9), python3-gi, gir1.2-gtk-4.0 (>= 4.12), pkexec | policykit-1
 Recommends: iw, ethtool
+Homepage: https://github.com/a5alaf/horn
 Maintainer: Horn contributors <horn@example.invalid>
 Description: Free, reversible Linux performance tuner
  Horn changes kernel, CPU, memory, storage, network and input settings for

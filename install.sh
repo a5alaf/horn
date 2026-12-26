@@ -28,6 +28,7 @@ fi
 
 install -Dm755 horn.py "$ROOT/lib/horn/horn.py"
 install -Dm644 horn_gui.py "$ROOT/lib/horn/horn_gui.py"
+install -Dm644 bug.png "$ROOT/lib/horn/bug.png"
 install -Dm644 LICENSE "$ROOT/share/licenses/horn/LICENSE"
 install -Dm644 README.md "$ROOT/share/doc/horn/README.md"
 install -Dm644 packaging/$ID.desktop "$ROOT/share/applications/$ID.desktop"

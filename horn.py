@@ -15,7 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
+BUGS_URL = "https://github.com/a5alaf/horn/issues/new"
 ROOT = ""  # tests point this at a fake system tree
 STATE = {  # desktop tweaks belong to one user and never need root
     "system": "/var/lib/horn/state.json",

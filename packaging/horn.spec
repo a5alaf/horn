@@ -3,6 +3,7 @@ Version:        @VERSION@
 Release:        1
 Summary:        Free, reversible Linux performance tuner
 License:        MIT
+URL:            https://github.com/a5alaf/horn
 Source0:        horn-%{version}.tar.gz
 BuildArch:      noarch
 AutoReqProv:    no

@@ -3,18 +3,22 @@
 A free performance tuner for Linux: kernel, CPU, memory, storage, GPU, network and input.
 Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
+<a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="20" alt="Green bug"> <b>Report Bugs</b></a>: found a bug? Tell us here.
+
 ![Horn's Background page](docs/screenshot.png)
 
 ## Install
 
+Download a package from [Releases](https://github.com/a5alaf/horn/releases).
+
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.1-1-any.pkg.tar.zst` |
-| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.1_all.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.1-1.noarch.rpm` |
-| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.1-1.noarch.rpm` |
-| Any, no install | `chmod +x Horn-1.0.1-x86_64.AppImage`, then run it |
-| Any, from source | unpack `horn-1.0.1.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.2-1-any.pkg.tar.zst` |
+| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.2_all.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.2-1.noarch.rpm` |
+| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.2-1.noarch.rpm` |
+| Any, no install | `chmod +x Horn-1.0.2-x86_64.AppImage`, then run it |
+| Any, from source | unpack `horn-1.0.2.tar.gz`, then `./install.sh` |
 
 Horn needs Python 3.9+, GTK 4.12+, PyGObject and polkit. Packages install them for you.
 The AppImage is small because it uses the Python and GTK already on your system, so they must be there.
@@ -104,7 +108,8 @@ from using it. It is provided as is, without warranty; see the [license](LICENSE
 
 ## Found a bug?
 
-Please open an issue in the Issues tab of Horn's GitHub repository. Include:
+<a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="32" alt="Green bug"></a>
+**[Report Bugs](https://github.com/a5alaf/horn/issues/new)**: if something is broken, crashes or acts strangely, report it here. Include:
 
 - your distribution, kernel version (`uname -r`) and desktop
 - how you installed Horn, and its version (`horn --version`)

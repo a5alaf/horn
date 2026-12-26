@@ -3,6 +3,7 @@ pkgver=@VERSION@
 pkgrel=1
 pkgdesc="Free, reversible Linux performance tuner"
 arch=(any)
+url="https://github.com/a5alaf/horn"
 license=(MIT)
 depends=(python python-gobject gtk4 polkit)
 optdepends=('scx-scheds: LAVD gaming scheduler'
