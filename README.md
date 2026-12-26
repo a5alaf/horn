@@ -9,12 +9,12 @@ Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.0-1-any.pkg.tar.zst` |
-| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.0_all.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.0-1.noarch.rpm` |
-| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.0-1.noarch.rpm` |
-| Any, no install | `chmod +x Horn-1.0.0-x86_64.AppImage`, then run it |
-| Any, from source | unpack `horn-1.0.0.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.1-1-any.pkg.tar.zst` |
+| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.1_all.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.1-1.noarch.rpm` |
+| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.1-1.noarch.rpm` |
+| Any, no install | `chmod +x Horn-1.0.1-x86_64.AppImage`, then run it |
+| Any, from source | unpack `horn-1.0.1.tar.gz`, then `./install.sh` |
 
 Horn needs Python 3.9+, GTK 4.12+, PyGObject and polkit. Packages install them for you.
 The AppImage is small because it uses the Python and GTK already on your system, so they must be there.
@@ -85,7 +85,8 @@ It cannot bypass filtering inside the mouse. If one slow click starts to count a
 
 ## Good to know
 
-- Other tools such as TLP, TuneD and power-profiles-daemon can overwrite Horn's CPU settings.
+- Other tools such as TLP, TuneD and power-profiles-daemon can overwrite Horn's CPU settings. Horn then marks the
+  tweak as overridden, and Apply sets it again.
 - `mitigations=off` and `init_on_alloc=0` remove real security protections.
 - Many distributions already set some of these values. Horn says so on each tweak, and then turning it on gains nothing.
 - The NVIDIA and AMD tweaks have not been tested on real cards yet.

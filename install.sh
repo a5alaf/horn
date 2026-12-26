@@ -7,7 +7,7 @@ cd "$(dirname "$0")"
 DESTDIR=${DESTDIR:-}
 PREFIX=${PREFIX:-/usr/local}
 if [ -z "$DESTDIR" ] && [ "$(id -u)" != 0 ]; then
-    exec sudo ./install.sh "$@"
+    exec sudo PREFIX="$PREFIX" ./install.sh "$@"
 fi
 ROOT=$DESTDIR$PREFIX
 ID=local.horn.Horn

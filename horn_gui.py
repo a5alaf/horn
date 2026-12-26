@@ -96,8 +96,7 @@ class Window(Gtk.ApplicationWindow):
         self.keep.set_active(horn.persistent())
         self.keep.set_sensitive(horn.can_persist())
         self.keep.set_tooltip_text("Needs an installed package or install.sh")
-        self.keep_handler = self.keep.connect("toggled", lambda b: self.run_root(
-            ["persist", "on" if b.get_active() else "off"]))
+        self.keep_handler = self.keep.connect("toggled", self.set_persistent)
         self.go = button("Apply", self.apply, "go")
         foot = box(False, 14, self.status, self.keep, self.go)
         foot.add_css_class("foot")
@@ -146,13 +145,17 @@ class Window(Gtk.ApplicationWindow):
             sw.set_active(i in self.supported and horn.BY_ID[i].level <= level)
 
     def refresh(self):
-        self.active = {i for scope in horn.STATE for i in horn.load(scope)["saved"]}
+        self.active = {i for scope in horn.STATE for i in horn.load(scope)["saved"]
+                       if i in horn.BY_ID}
+        self.drifted = {i for i in self.active if horn.drifted(horn.BY_ID[i])}
         for i, sw in self.switches.items():
             t = horn.BY_ID[i]
             sw.set_active(i in self.active)
             sw.set_sensitive(i in self.supported or i in self.active)
             self.notes[i].set_text(
                 "Not available on this machine" if i not in self.supported
+                else "On, but the system uses another value now. Press Apply to set it again."
+                if i in self.drifted
                 else "On" if i in self.active
                 else "Your system already uses this value" if horn.is_live(t) else "Off")
         self.count()
@@ -160,14 +163,18 @@ class Window(Gtk.ApplicationWindow):
     def count(self):
         if not hasattr(self, "active"):
             return
-        n = len(set(self.chosen()) ^ self.active)
+        n = len((set(self.chosen()) ^ self.active) | self.drifted)
         self.go.set_sensitive(n > 0)
         self.status.set_text(f"{n} change{'s' * (n != 1)} not applied" if n
                              else f"{len(self.active)} tweaks on")
 
     def apply(self):
         scopes = {s: {i for i in self.chosen() if horn.BY_ID[i].scope == s} for s in horn.STATE}
-        now = {s: {i for i in self.active if horn.BY_ID[i].scope == s} for s in horn.STATE}
+        intact = self.active - self.drifted
+        # A tweak that drifted differs from "chosen" either way, so it is applied or reverted.
+        now = {s: {i for i in intact if horn.BY_ID[i].scope == s}
+               | {i + " drifted" for i in self.drifted if horn.BY_ID[i].scope == s}
+               for s in horn.STATE}
         self.pending_user = scopes["user"] if scopes["user"] != now["user"] else None
         if scopes["system"] != now["system"]:
             self.run_root(["set", *(i for i in self.chosen() if i in scopes["system"])])
@@ -176,11 +183,24 @@ class Window(Gtk.ApplicationWindow):
 
     def apply_user(self):
         """Desktop settings belong to this user, so they are written here and not as root."""
-        problems = horn.change(self.pending_user, True, "user")
+        problems = horn.change(self.pending_user, None, "user")
         self.pending_user = None
         return "\n".join(f"{i}: {e[0]}" for i, e in problems.items())
 
-    def run_root(self, args):
+    def set_persistent(self, check):
+        self.run_root(["persist", "on" if check.get_active() else "off"], self.persistent_done)
+
+    def persistent_done(self, code, err):
+        """Unlike finish(), this keeps switches that are not applied yet."""
+        self.idle()
+        self.count()
+        if code in (126, 127):
+            self.status.set_text("Cancelled. Nothing changed.")
+        elif code:
+            self.show_problem(err)
+
+    def run_root(self, args, done=None):
+        done = done or self.finish
         self.set_busy(True)
         self.status.set_text("Working…")
         cmd = ["pkexec", *horn.self_command(), *args]
@@ -188,23 +208,31 @@ class Window(Gtk.ApplicationWindow):
             proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.STDOUT_PIPE
                                       | Gio.SubprocessFlags.STDERR_PIPE)
         except GLib.Error as e:
-            self.finish(1, e.message)
+            done(1, e.message)
             return
-        proc.communicate_utf8_async(None, None, self.root_done)
+        proc.communicate_utf8_async(None, None, self.root_done, done)
 
-    def root_done(self, proc, result):
+    def root_done(self, proc, result, done):
         try:
             _, _, err = proc.communicate_utf8_finish(result)
             code = proc.get_exit_status() if proc.get_if_exited() else 1
         except GLib.Error as e:
             code, err = 1, e.message
-        self.finish(code, err or "")
+        done(code, err or "")
 
-    def finish(self, code, err):
+    def idle(self):
         self.set_busy(False)
         with self.keep.handler_block(self.keep_handler):
             self.keep.set_active(horn.persistent())
+
+    def show_problem(self, text):
+        Gtk.AlertDialog(message="Some changes did not apply",
+                        detail=text.strip()[:2000]).show(self)
+
+    def finish(self, code, err):
+        self.idle()
         if code in (126, 127):  # pkexec: dismissed or not authorised; keep the user's choices
+            self.pending_user = None
             self.count()
             self.status.set_text("Cancelled. Nothing changed.")
             return
@@ -217,8 +245,7 @@ class Window(Gtk.ApplicationWindow):
                 code, err = code or 2, f"{err}\n{failed}"
         self.refresh()
         if code:
-            Gtk.AlertDialog(message="Some changes did not apply",
-                            detail=err.strip()[:2000]).show(self)
+            self.show_problem(err)
         elif "debounce" in self.active:
             self.status.set_text(f"{len(self.active)} tweaks on. Log out and in once to load "
                                  "the debounce setting.")
@@ -271,9 +298,15 @@ class Window(Gtk.ApplicationWindow):
             sw = Gtk.Switch(active=enabled)
             sw.update_property([Gtk.AccessibleProperty.LABEL], [title])
             sw.connect("notify::active",
-                       lambda sw, _, name=name: horn.set_startup(name, sw.get_active()))
+                       lambda sw, _, name=name: self.set_startup(name, sw.get_active()))
             cards.append(self.card(box(True, 4, label(title, "name"), label(name, "soft")), sw))
         return cards
+
+    def set_startup(self, name, enabled):
+        try:
+            horn.set_startup(name, enabled)
+        except OSError as e:
+            self.show_problem(str(e))
 
     # ----- click test -----
 
@@ -294,8 +327,9 @@ class Window(Gtk.ApplicationWindow):
                       "presses, the switch is worn: turn debounce back on.", "soft"),
                 button("Start over", self.reset_clicks)]
 
-    def on_click(self, _, event):
-        kind = event.get_event_type()
+    def on_click(self, controller, _):
+        event = controller.get_current_event()  # PyGObject passes None as the signal's event
+        kind = event.get_event_type() if event else None
         if kind not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
             return False
         now, button_no = event.get_time(), event.get_button()

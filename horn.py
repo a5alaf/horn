@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 ROOT = ""  # tests point this at a fake system tree
 STATE = {  # desktop tweaks belong to one user and never need root
     "system": "/var/lib/horn/state.json",
@@ -104,9 +104,15 @@ def write(path, value):
     if path == "scx:":
         current = read(path)
         if value == "none":
-            return tool("scxctl", "stop") if current != "none" else None
-        verb = "start" if current == "none" else "switch"
-        return tool("scxctl", verb, "--sched", value, "--mode", "gaming")
+            tool("scxctl", "stop")
+        else:
+            verb = "start" if current == "none" else "switch"
+            tool("scxctl", verb, "--sched", value, "--mode", "gaming")
+        for _ in range(50):  # scxctl returns before the scheduler is attached
+            if read(path) == value:
+                break
+            time.sleep(0.1)
+        return
     # No O_CREAT: a missing knob must be an error, never a new file.
     fd = os.open(ROOT + path, os.O_WRONLY | os.O_TRUNC)
     try:
@@ -185,7 +191,8 @@ def kwin_get(device, prop):
 
 
 def kwin_pointers():
-    """Mice and trackpoints as {name: D-Bus path}. Event numbers change at reboot, names do not."""
+    """Mice and trackpoints as {name: [D-Bus paths]}. Event numbers change at reboot, names do
+    not. One mouse can show up as several devices with the same name."""
     found = re.findall(r"event\d+", tool("busctl", "--user", "get-property", *KWIN,
                                          "org.kde.KWin.InputDeviceManager", "devicesSysNames"))
     out = {}
@@ -193,25 +200,27 @@ def kwin_pointers():
         device = f"{KWIN[1]}/{event}"
         if (kwin_get(device, "pointer") == "true" and kwin_get(device, "touchpad") == "false"
                 and kwin_get(device, "supportsPointerAccelerationProfileFlat") == "true"):
-            out[kwin_get(device, "name").strip('"')] = device
+            out.setdefault(kwin_get(device, "name").strip('"'), []).append(device)
     return out
 
 
-def kwin_device(name):
+def kwin_devices(name):
     try:
         return kwin_pointers()[name]
     except KeyError:
-        raise FileNotFoundError(f"{name} is unplugged") from None
+        # Not FileNotFoundError: KDE remembers the setting, so the revert must stay pending.
+        raise OSError("not connected, plug it in and try again") from None
 
 
 def read_kwin(name):
-    return "flat" if kwin_get(kwin_device(name),
-                              "pointerAccelerationProfileFlat") == "true" else "adaptive"
+    flat = [kwin_get(d, "pointerAccelerationProfileFlat") == "true" for d in kwin_devices(name)]
+    return "flat" if all(flat) else "adaptive"
 
 
 def write_kwin(name, value):
-    tool("busctl", "--user", "set-property", KWIN[0], kwin_device(name),
-         "org.kde.KWin.InputDevice", f"pointerAccelerationProfile{value.capitalize()}", "b", "true")
+    for device in kwin_devices(name):
+        tool("busctl", "--user", "set-property", KWIN[0], device, "org.kde.KWin.InputDevice",
+             f"pointerAccelerationProfile{value.capitalize()}", "b", "true")
 
 
 def kconf_args(name):
@@ -369,7 +378,8 @@ def deep_idle():
 
 
 def real_disks():
-    return [os.path.dirname(p) for p in paths("/sys/block/*/device")]
+    return [os.path.dirname(p) for p in paths("/sys/block/*/device")
+            if not re.match(r"sr\d|fd\d", p.split("/")[3])]  # optical and floppy drives
 
 
 def disk_scheduler():
@@ -426,6 +436,12 @@ def scx():
     return [("scx:", "lavd")] if ok else []
 
 
+def preempt():
+    # Only root can look in debugfs, but the version string says whether the switch exists.
+    dynamic = ROOT or "PREEMPT_DYNAMIC" in os.uname().version
+    return [("/sys/kernel/debug/sched/preempt", "full")] if dynamic else []
+
+
 def zswap():
     """zswap in front of zram compresses everything twice."""
     try:
@@ -448,9 +464,9 @@ def units(value, *names):
 
 
 def own_files(*pairs):
-    """(program, file) pairs: only where the program is installed and the file is free."""
-    return lambda: [("file:" + f, "on") for program, f in pairs
-                    if (program is None or has_tool(program)) and read_file(f) != "other"]
+    """(programs, file) pairs: only where a program is installed and the file is free."""
+    return lambda: [("file:" + f, "on") for programs, f in pairs
+                    if (not programs or any(map(has_tool, programs))) and read_file(f) != "other"]
 
 
 def readable(path):
@@ -573,7 +589,7 @@ TWEAKS = [
           "Switches to the sched_ext LAVD scheduler in gaming mode through scxctl.", 2, scx),
     Tweak("preempt", "Scheduler", "Full kernel preemption",
           "Urgent tasks interrupt kernel work at once. Smoother, with slightly less "
-          "throughput.", 2, lambda: [("/sys/kernel/debug/sched/preempt", "full")]),
+          "throughput.", 2, preempt),
     Tweak("autogroup", "Scheduler", "Group tasks by session",
           "Background builds take less CPU time from what you are using.", 1,
           sysctl(kernel__sched_autogroup_enabled=1)),
@@ -622,7 +638,8 @@ TWEAKS = [
     Tweak("write-throttle", "Storage", "No write throttling",
           "Background writes are no longer held back to protect reads. More throughput, but the "
           "desktop can lag during big copies.", 3,
-          lambda: [(d + "/queue/wbt_lat_usec", "0") for d in real_disks()]),
+          # The file exists but cannot be read on disks without write throttling.
+          lambda: [(p, "0") for d in real_disks() if readable(p := d + "/queue/wbt_lat_usec")]),
     Tweak("nvme-sleep", "Storage", "No NVMe sleep",
           "The drive stays out of its slow power states. Uses more battery.", 2,
           each("/sys/class/nvme/nvme*/power/pm_qos_latency_tolerance_us", "0")),
@@ -701,10 +718,10 @@ TWEAKS = [
     Tweak("browser-telemetry", "Privacy", "Browser usage reports off",
           "Adds a policy file for Firefox, Chrome, Chromium and Brave. The browser will say it "
           "is managed by your organisation.", 2,
-          own_files(("firefox", "/etc/firefox/policies/policies.json"),
-                    ("google-chrome-stable", "/etc/opt/chrome/policies/managed/horn.json"),
-                    ("chromium", "/etc/chromium/policies/managed/horn.json"),
-                    ("brave", "/etc/brave/policies/managed/horn.json"))),
+          own_files((("firefox", "firefox-esr"), "/etc/firefox/policies/policies.json"),
+                    (("google-chrome-stable", "google-chrome"), "/etc/opt/chrome/policies/managed/horn.json"),
+                    (("chromium", "chromium-browser"), "/etc/chromium/policies/managed/horn.json"),
+                    (("brave", "brave-browser"), "/etc/brave/policies/managed/horn.json"))),
     Tweak("tool-telemetry", "Privacy", "Developer tool telemetry off",
           "Sets the opt-out variables for .NET, PowerShell, Homebrew, Next.js and tools that "
           "follow DO_NOT_TRACK. Loads at the next login.", 1,
@@ -767,6 +784,18 @@ def is_live(tweak):
         return bool(found) and all(same(read(p), v) for p, v in found)
     except (OSError, subprocess.SubprocessError):
         return False
+
+
+def drifted(tweak):
+    """True when a knob of a tweak that is on holds another value: a failed write, or another
+    tool changed it. Knobs that only root can read do not count."""
+    for path, value in targets(tweak):
+        try:
+            if not same(read(path), value):
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
 
 
 # ---------- state, apply, revert ----------
@@ -845,23 +874,21 @@ def revert(state, tweak_id):
     return errors
 
 
-def change(ids, exact, scope="system"):
-    """Turn ids on. With exact, everything else Horn turned on goes back to its original."""
+def change(on=(), off=(), scope="system"):
+    """Turn tweaks on and off. off=None means everything that is not in on."""
     folder = Path(ROOT + STATE[scope]).parent
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / "lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load(scope)
-        ids = [t.id for t in TWEAKS if t.id in ids and t.scope == scope]
-        problems = {}
-        if exact:
-            for i in [i for i in state["saved"] if i not in ids]:
-                problems[i] = revert(state, i)
-            state["wanted"] = ids
-        else:
-            state["wanted"] = [t.id for t in TWEAKS if t.id in {*ids, *state["wanted"]}]
+        on = [t.id for t in TWEAKS if t.id in on and t.scope == scope]
+        if off is None:
+            off = {*state["saved"], *state["wanted"]} - set(on)
+        problems = {i: revert(state, i) for i in list(state["saved"]) if i in off}
+        wanted = {*state["wanted"], *on} - set(off)
+        state["wanted"] = [t.id for t in TWEAKS if t.id in wanted]
         store(state)
-        for i in ids:
+        for i in on:
             problems[i] = apply(state, BY_ID[i])
         return {i: e for i, e in problems.items() if e}
 
@@ -881,7 +908,7 @@ def self_command():
 
 def cpu_list(text):
     cpus = set()
-    for part in text.strip().split(","):
+    for part in filter(None, text.strip().split(",")):
         first, _, last = part.partition("-")
         cpus.update(range(int(first), int(last or first) + 1))
     return cpus
@@ -903,6 +930,7 @@ def fast_cores():
 
 
 def own_processes(names):
+    names = {n[:15] for n in names}  # the kernel cuts process names off there
     for stat in glob.glob("/proc/[0-9]*/comm"):
         pid = int(stat.split("/")[2])
         try:
@@ -930,10 +958,18 @@ def run_game(cmd, no_vsync=False, pin=False, pause=()):
     # Children inherit both. The default timer slack lets sleeps run 50 µs late.
     PR_SET_TIMERSLACK = 29
     ctypes.CDLL(None).prctl(PR_SET_TIMERSLACK, ctypes.c_ulong(1), 0, 0, 0)
-    if pin and fast_cores():
-        os.sched_setaffinity(0, fast_cores())
-    if has_tool("systemd-inhibit"):
-        cmd = ["systemd-inhibit", "--what=idle", "--who=Horn", "--why=Game running", *cmd]
+    # Every extra below is optional: if one is refused, the game must still start.
+    try:
+        if pin and fast_cores():
+            os.sched_setaffinity(0, fast_cores())
+    except OSError as e:
+        print(f"horn: cannot pin to the fastest cores: {e}", file=sys.stderr)
+    inhibit = ["systemd-inhibit", "--what=idle", "--who=Horn", "--why=Game running"]
+    try:
+        tool(*inhibit, "true")
+        cmd = [*inhibit, *cmd]
+    except OSError:
+        pass
     scope = ["systemd-run", "--user", "--scope", "--quiet", "--collect",
              "-p", "CPUWeight=1000", "-p", "IOWeight=1000", "--"]
     # Newer systemd-run rewrites "$" in arguments unless told not to; older ones lack the option.
@@ -957,13 +993,18 @@ def run_game(cmd, no_vsync=False, pin=False, pause=()):
         else:
             sys.exit(128 + number)
     # Always reach the finally block, or paused programs would stay frozen.
-    for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, forward)
+    signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl+C reaches the game by itself
     try:
         for pid in own_processes(set(pause)):
             os.kill(pid, signal.SIGSTOP)
             paused.append(pid)
-        child = subprocess.Popen(cmd, env=env)
+        try:
+            child = subprocess.Popen(cmd, env=env)
+        except OSError as e:
+            print(f"horn: {e}", file=sys.stderr)
+            return 127
         code = child.wait()
         return code if code >= 0 else 128 - code
     finally:
@@ -981,12 +1022,16 @@ def steam_games():
     names = set()
     for root in roots:
         try:
-            text = Path(root + "/steamapps/libraryfolders.vdf").read_text()
+            text = Path(root + "/steamapps/libraryfolders.vdf").read_text(errors="replace")
         except OSError:
             continue
         for library in {root, *re.findall(r'"path"\s+"([^"]+)"', text)}:
             for manifest in glob.glob(glob.escape(library) + "/steamapps/appmanifest_*.acf"):
-                m = re.search(r'"name"\s+"([^"]+)"', Path(manifest).read_text(errors="replace"))
+                try:
+                    text = Path(manifest).read_text(errors="replace")
+                except OSError:
+                    continue
+                m = re.search(r'"name"\s+"([^"]+)"', text)
                 if m and not re.match(r"Proton|Steam Linux Runtime|Steamworks", m[1]):
                     names.add(m[1])
     return sorted(names, key=str.lower)
@@ -997,6 +1042,9 @@ ESSENTIAL = re.compile(r"org\.kde\.(plasma|polkit)|polkit|gnome-|org\.gnome|at-s
                        r"powerdevil|kaccess|xdg-|snap-userd|gmenudbus|xembedsni|nm-applet")
 
 
+OFF_LINE = r"(?mi)^(Hidden=true|X-GNOME-Autostart-enabled=false)"
+
+
 def autostart_dirs():
     base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
     return Path(ROOT + base + "/autostart"), Path(ROOT + "/etc/xdg/autostart")
@@ -1005,7 +1053,8 @@ def autostart_dirs():
 def startup_apps():
     """[(file name, title, enabled)] for programs that start at login."""
     mine, system = autostart_dirs()
-    files = {f.name: f for d in (system, mine) for f in sorted(d.glob("*.desktop"))}
+    files = {f.name: f for d in (system, mine) for f in sorted(d.glob("*.desktop"))
+             if f.is_file()}  # false for a broken link
     out = []
     for name, file in files.items():
         if ESSENTIAL.match(name):
@@ -1014,7 +1063,7 @@ def startup_apps():
         original = system / name
         title_text = original.read_text(errors="replace") if original.exists() else text
         title = re.search(r"^Name=(.+)$", title_text, re.M)
-        out.append((name, title[1] if title else name, not re.search(r"(?mi)^Hidden=true", text)))
+        out.append((name, title[1] if title else name, not re.search(OFF_LINE, text)))
     return sorted(out, key=lambda a: a[1].lower())
 
 
@@ -1032,7 +1081,7 @@ def set_startup(name, enabled):
     if enabled and text == stub and (system / name).exists():
         file.unlink()
         return
-    text = re.sub(r"(?mi)^Hidden=.*\n?", "", text)
+    text = re.sub(OFF_LINE + r".*\n?", "", text)
     if not enabled:
         text = text.replace("[Desktop Entry]\n", "[Desktop Entry]\nHidden=true\n", 1)
     replace_file(file, text)
@@ -1076,10 +1125,19 @@ def main():
     p.add_argument("--pin", action="store_true", help="use only the fastest cores")
     p.add_argument("--pause", action="append", default=[], metavar="PROCESS",
                    help="freeze this program of yours until the game ends (repeatable)")
-    p.add_argument("game", nargs="+", metavar="COMMAND")
+    p.add_argument("game", nargs=argparse.REMAINDER, metavar="-- COMMAND")
     sub.add_parser("measure", help="measure wake-up latency")
     sub.add_parser("boot", help=argparse.SUPPRESS)
-    args = ap.parse_args()
+    argv, game = sys.argv[1:], []
+    if argv[:1] == ["run"] and "--" in argv:
+        # Everything after the first "--" is the game's, including any "--" of its own.
+        cut = argv.index("--")
+        argv, game = argv[:cut], argv[cut + 1:]
+    args = ap.parse_args(argv)
+    if args.cmd == "run":
+        args.game += game
+        if not args.game:
+            ap.error("run needs a command: horn run -- COMMAND")
 
     if args.cmd is None:
         sys.dont_write_bytecode = True  # package removal would leave the cache behind
@@ -1092,7 +1150,8 @@ def main():
     ids = []
     for name in getattr(args, "names", []):
         if name in PROFILES:
-            ids += [t.id for t in TWEAKS if t.level <= PROFILES[name] and targets(t)]
+            ids += [t.id for t in TWEAKS if t.level <= PROFILES[name]
+                    and (args.cmd == "off" or targets(t))]
         elif name in BY_ID:
             ids.append(name)
         else:
@@ -1106,7 +1165,7 @@ def main():
     if args.cmd == "list":
         saved = {**load()["saved"], **load("user")["saved"]}
         for t in TWEAKS:
-            status = ("on" if t.id in saved else "already set" if is_live(t)
+            status = (("overridden" if drifted(t) else "on") if t.id in saved else "already set" if is_live(t)
                       else "off" if targets(t) else "unsupported")
             print(f"{t.id:16} {status:12} {list(PROFILES)[t.level - 1]:8} {t.title}")
         return
@@ -1121,6 +1180,7 @@ def main():
                 print(f"  {path}: {now} -> {value}")
         return
 
+    os.umask(0o022)  # the window runs as a normal user and must be able to read the state
     root = os.geteuid() == 0
     scope = "system" if root else "user"
     if not root and args.cmd in ("persist", "boot"):
@@ -1138,14 +1198,13 @@ def main():
         if len(other) == len(ids):
             sys.exit(1)
     if args.cmd == "on":
-        problems = change(ids, False, scope)
+        problems = change(ids, scope=scope)
+    elif args.cmd == "off":
+        problems = change(off=ids, scope=scope)
     elif args.cmd == "boot":
-        problems = change(load()["wanted"], False)
+        problems = change(load()["wanted"])
     else:
-        if args.cmd == "off":
-            state = load(scope)
-            ids = [i for i in {*state["saved"], *state["wanted"]} if i not in ids]
-        problems = change(ids, True, scope)  # "reset" keeps no ids
+        problems = change(ids, None, scope)  # "reset" keeps no ids
     for i, errors in problems.items():
         # One line per tweak: a per-core failure repeats 16 times or more.
         more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""
