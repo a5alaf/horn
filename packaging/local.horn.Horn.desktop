@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Horn
+Comment=Linux performance tuner
+Exec=horn
+Icon=local.horn.Horn
+Terminal=false
+Categories=System;Settings;
+Keywords=performance;gaming;tweaks;latency;debounce;

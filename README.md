@@ -95,6 +95,21 @@ It cannot bypass filtering inside the mouse. If one slow click starts to count a
 Run `horn reset` as your user first, for the desktop tweaks. Then remove the package, or run
 `./install.sh --uninstall`. Both revert the system tweaks.
 
+## Disclaimer
+
+Use Horn at your own risk. It changes low-level system settings, and some tweaks raise heat, power use or the chance
+of instability. Horn and its contributors are not responsible for any damage, data loss or other problems that come
+from using it. It is provided as is, without warranty; see the [license](LICENSE). Back up important data first.
+
+## Found a bug?
+
+Please open an issue in the Issues tab of Horn's GitHub repository. Include:
+
+- your distribution, kernel version (`uname -r`) and desktop
+- how you installed Horn, and its version (`horn --version`)
+- the tweak or page involved, what you expected and what happened
+- the output of `horn list` and any error message
+
 ## Build and test
 
 ```

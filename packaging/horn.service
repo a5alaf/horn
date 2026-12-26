@@ -1,0 +1,10 @@
+[Unit]
+Description=Re-apply Horn performance tweaks
+After=systemd-sysctl.service systemd-tmpfiles-setup.service power-profiles-daemon.service tlp.service scx_loader.service
+
+[Service]
+Type=oneshot
+ExecStart=@PREFIX@/bin/horn boot
+
+[Install]
+WantedBy=multi-user.target
