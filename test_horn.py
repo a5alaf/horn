@@ -194,6 +194,217 @@ class HornTest(unittest.TestCase):
         data = horn.load_measurements()
         self.assertEqual((data["before"]["tweaks"], data["after"]["tweaks"]), (0, 21))
 
+    def card(self, number, address, vendor, device, memory=None, discrete=False):
+        real = f"/sys/devices/pci0000:00/{address}"
+        if discrete:
+            self.put(real + "/mem_busy_percent", "0")
+        self.put(real + "/vendor", vendor)
+        self.put(real + "/device", device)
+        if memory:
+            self.put(real + "/mem_info_vram_total", str(memory))
+        link = Path(horn.ROOT + f"/sys/class/drm/card{number}")
+        link.mkdir(parents=True)
+        (link / "device").symlink_to(horn.ROOT + real)
+        return real
+
+    def test_amd_card_wins_over_nvidia(self):
+        self.card(0, "0000:01:00.0", "0x10de", "0x2684")
+        self.assertIn("__GL_MaxFramesAllowed", horn.card_env({}))
+        self.assertNotIn("DRI_PRIME", horn.card_env({}))  # NVIDIA only: nothing to choose
+        self.assertTrue(horn.in_profile(horn.BY_ID["nvidia-power"], "extreme"))
+        self.card(1, "0000:0c:00.0", "0x1002", "0x164e", 32 << 30)  # built into the CPU
+        self.card(2, "0000:03:00.0", "0x1002", "0x744c", 24 << 30, True)
+        env = horn.card_env({})
+        self.assertEqual(env["DRI_PRIME"], "pci-0000_03_00_0")
+        self.assertEqual(env["MESA_VK_DEVICE_SELECT"], "1002:744c")
+        self.assertEqual(env["__GLX_VENDOR_LIBRARY_NAME"], "mesa")
+        self.assertNotIn("__GL_MaxFramesAllowed", env)
+        self.assertFalse(horn.in_profile(horn.BY_ID["nvidia-power"], "extreme"))
+        self.assertTrue(horn.in_profile(horn.BY_ID["amd-power"], "extreme"))
+        self.assertNotIn("DRI_PRIME", horn.card_env({"__NV_PRIME_RENDER_OFFLOAD": "1"}))
+        self.assertEqual(horn.card_env({}, any_card=True)["MESA_VK_DEVICE_SELECT"], "10de:2684")
+
+    def test_laptop_games_move_to_the_nvidia_card(self):
+        self.card(0, "0000:00:02.0", "0x8086", "0x46a6")
+        self.assertEqual(horn.card_env({}), {})  # one card: nothing to choose
+        self.card(1, "0000:01:00.0", "0x10de", "0x28a0")
+        self.assertEqual(horn.card_env({})["DRI_PRIME"], "pci-0000_01_00_0")  # open Mesa driver
+        self.put("/sys/module/nvidia/version", "580")
+        env = horn.card_env({})
+        self.assertEqual(env["__NV_PRIME_RENDER_OFFLOAD"], "1")
+        self.assertEqual(env["__GLX_VENDOR_LIBRARY_NAME"], "nvidia")
+        self.assertNotIn("DRI_PRIME", env)
+        self.assertNotIn("__NV_PRIME_RENDER_OFFLOAD", horn.card_env({"DRI_PRIME": "0"}))
+
+    def test_amd_and_nvidia_laptop_follows_the_choice(self):
+        self.put("/sys/module/nvidia/version", "580")
+        self.card(0, "0000:05:00.0", "0x1002", "0x1900", 512 << 20)
+        self.card(1, "0000:01:00.0", "0x10de", "0x28a0")
+        self.assertEqual(horn.card_env({})["DRI_PRIME"], "pci-0000_05_00_0")
+        self.assertEqual(horn.card_env({}, any_card=True)["__NV_PRIME_RENDER_OFFLOAD"], "1")
+
+    def test_arc_card_wins_over_integrated_and_gets_its_rated_power(self):
+        self.card(0, "0000:00:02.0", "0x8086", "0x46a6")
+        arc = self.card(1, "0000:03:00.0", "0x8086", "0x56a0")
+        self.assertEqual(horn.card_env({})["MESA_VK_DEVICE_SELECT"], "8086:56a0")
+        self.put(arc + "/hwmon/hwmon2/power1_rated_max", "190000000")
+        self.put(arc + "/hwmon/hwmon2/power1_max", "0")
+        self.assertEqual(horn.arc_power(), [])  # 0 is "no limit", which is better
+        self.put(arc + "/hwmon/hwmon2/power1_max", "120000000")
+        self.assertEqual(horn.change(["intel-gpu"]), {})
+        self.assertEqual(self.get(arc + "/hwmon/hwmon2/power1_max"), "190000000")
+
+    def test_nvidia_clock_lock_and_release(self):
+        calls = []
+
+        def smi(*cmd):
+            calls.append(cmd[1:])
+            return "0, 2100\n1, [N/A]\n"
+        with mock.patch.object(horn, "tool", smi), mock.patch.object(horn, "has_tool", bool):
+            self.assertEqual(horn.change(["nvidia-clock"]), {})
+            self.assertIn(("-i", "0", "-lgc", "2100,2100"), calls)
+            self.assertTrue(horn.is_live(horn.BY_ID["nvidia-clock"]))
+            self.assertEqual(horn.change([], None), {})
+            self.assertEqual(calls[-1], ("-i", "0", "-rgc"))
+            self.assertFalse(horn.is_live(horn.BY_ID["nvidia-clock"]))
+
+    def test_asus_laptop_limits(self):
+        base = "/sys/class/firmware-attributes/asus-armoury/attributes/"
+        for name, now, most in (("nv_dynamic_boost", "5", "25"), ("nv_temp_target", "75", "87"),
+                                ("ppt_pl1_spl", "45", "80")):
+            self.put(f"{base}{name}/current_value", now)
+            self.put(f"{base}{name}/max_value", most)
+        self.assertEqual(horn.change(["nvidia-laptop", "chip-power"]), {})
+        self.assertEqual(self.get(base + "nv_dynamic_boost/current_value"), "25")
+        self.assertEqual(self.get(base + "ppt_pl1_spl/current_value"), "80")
+        self.assertEqual(horn.change([], None), {})
+        self.assertEqual(self.get(base + "nv_temp_target/current_value"), "75")
+
+    def test_dynamic_boost_is_only_for_laptops(self):
+        with mock.patch.object(horn, "units", lambda *a: lambda: [("unit:x", "on")]):
+            self.put("/sys/class/dmi/id/chassis_type", "3")
+            self.assertEqual(horn.nvidia_boost(), [])
+            self.put("/sys/class/dmi/id/chassis_type", "10")
+            self.assertEqual(horn.nvidia_boost(), [("unit:x", "on")])
+
+    def test_graphics_cards_have_their_own_sleep_switch(self):
+        for address, kind in (("0000:01:00.0", "0x030200"), ("0000:02:00.0", "0x010802")):
+            self.put(f"/sys/bus/pci/devices/{address}/class", kind)
+            self.put(f"/sys/bus/pci/devices/{address}/power/control", "auto")
+        self.assertEqual([len(horn.targets(horn.BY_ID[i])) for i in ("gpu-sleep", "pci-sleep")], [1, 1])
+        self.assertEqual(horn.change(["gpu-sleep"]), {})
+        self.assertEqual(self.get("/sys/bus/pci/devices/0000:01:00.0/power/control"), "on")
+        self.assertEqual(self.get("/sys/bus/pci/devices/0000:02:00.0/power/control"), "auto")
+
+    def test_boot_flags_follow_the_loaded_driver(self):
+        self.put("/sys/module/nvidia/version", "580")
+        drivers = {f.split(".")[0] for f, _ in horn.boot_flags()}
+        self.assertIn("nvidia", drivers)
+        self.assertFalse(drivers & {"amdgpu", "i915", "xe"})
+
+    def test_server_profile(self):
+        self.assertEqual(horn.SERVER - set(horn.BY_ID), set())
+        server = [t for t in horn.TWEAKS if t.group == "Server"]
+        self.assertTrue(all(t.id in horn.SERVER for t in server))
+        self.assertFalse(any(horn.in_profile(t, "extreme") for t in server))
+        self.assertTrue(all(t.level < 3 for t in horn.TWEAKS if t.id in horn.SERVER))
+        chassis = "/sys/class/dmi/id/chassis_type"
+        self.put(chassis, "3")
+        self.assertTrue(horn.in_profile(horn.BY_ID["srv-awake"], "server"))
+        self.put(chassis, "10")
+        self.assertFalse(horn.in_profile(horn.BY_ID["srv-awake"], "server"))
+
+    def test_server_tweaks_apply_and_revert(self):
+        self.put("/proc/sys/net/core/somaxconn", "4096")
+        self.put("/proc/sys/net/core/rmem_default", "4194304")
+        ids = ["srv-memlock", "srv-connections", "srv-udp"]
+        self.assertEqual(horn.change(ids), {})
+        self.assertEqual(self.get("/proc/sys/net/core/somaxconn"), "65535")
+        self.assertEqual(self.get("/proc/sys/net/core/rmem_default"), "4194304")  # never lowered
+        limits = Path(horn.ROOT + "/etc/security/limits.d/90-horn.conf")
+        self.assertIn("memlock unlimited", limits.read_text())
+        self.assertEqual(horn.change([], None), {})
+        self.assertFalse(limits.exists())
+        self.assertEqual(self.get("/proc/sys/net/core/somaxconn"), "4096")
+
+    def test_amd_integrated_memory_flag_fits_the_pc(self):
+        self.put("/proc/meminfo", "MemTotal:       67108864 kB\n")
+        self.assertFalse(any(f.startswith("ttm.") for f, _ in horn.boot_flags()))
+        self.card(0, "0000:05:00.0", "0x1002", "0x1900", 512 << 20)
+        with mock.patch.object(horn.os, "sysconf", lambda _: 4096):
+            self.assertIn("ttm.pages_limit=12582912", dict(horn.boot_flags()))  # 48 of 64 GB
+
+    def test_single_amd_card_is_left_as_default(self):
+        self.card(0, "0000:03:00.0", "0x1002", "0x744c", 24 << 30, True)
+        self.assertEqual(horn.card_env({}), {"AMD_VULKAN_ICD": "RADV"})
+
+    def test_amd_tweaks_apply_and_revert(self):
+        amd = self.card(0, "0000:03:00.0", "0x1002", "0x744c", 24 << 30, True)
+        nvidia = self.card(1, "0000:01:00.0", "0x10de", "0x2684")
+        for card in (amd, nvidia):
+            self.put(card + "/hwmon/hwmon3/power1_cap", "300000000")
+            self.put(card + "/hwmon/hwmon3/power1_cap_max", "350000000")
+        status = "/sys/devices/system/cpu/amd_pstate/status"
+        x3d = "/sys/bus/platform/drivers/amd_x3d_vcache/AMDI0101:00/amd_x3d_mode"
+        self.put(status, "passive")
+        self.put(x3d, "frequency")
+        ids = ["amd-pstate", "amd-x3d", "amd-power"]
+        self.assertEqual(horn.change(ids), {})
+        self.assertEqual([self.get(status), self.get(x3d)], ["active", "cache"])
+        self.assertEqual(self.get(amd + "/hwmon/hwmon3/power1_cap"), "350000000")
+        self.assertEqual(self.get(nvidia + "/hwmon/hwmon3/power1_cap"), "300000000")
+        self.assertEqual(horn.change([], None), {})
+        self.assertEqual([self.get(status), self.get(x3d)], ["passive", "frequency"])
+        self.assertEqual(self.get(amd + "/hwmon/hwmon3/power1_cap"), "300000000")
+
+    def test_intel_integrated_graphics(self):
+        self.card(0, "0000:00:02.0", "0x8086", "0x46a6")
+        card = "/sys/class/drm/card0"
+        for name, value in {"gt_RP0_freq_mhz": "1400", "gt_max_freq_mhz": "900",
+                            "gt_boost_freq_mhz": "1400", "gt/gt0/slpc_ignore_eff_freq": "1",
+                            "gt/gt0/slpc_power_profile": "base    [power_saving]"}.items():
+            self.put(f"{card}/{name}", value)
+        for zone, rated, limit in (("intel-rapl", "28000000", "64000000"),
+                                   ("intel-rapl-mmio", "28000000", "20000000")):
+            for name, value in {"name": "package-0", "constraint_0_name": "long_term",
+                                "constraint_0_max_power_uw": rated,
+                                "constraint_0_power_limit_uw": limit}.items():
+                self.put(f"/sys/class/powercap/{zone}:0/{name}", value)
+        self.assertTrue(horn.only_integrated())
+        self.assertFalse(horn.in_profile(horn.BY_ID["cpu-pin-clock"], "extreme"))
+        self.assertEqual(horn.change(["intel-gpu", "chip-power"]), {})
+        self.assertEqual(self.get(card + "/gt_max_freq_mhz"), "1400")
+        self.assertEqual(self.get(card + "/gt/gt0/slpc_power_profile"), "base")
+        limit = "/sys/class/powercap/{}:0/constraint_0_power_limit_uw"
+        self.assertEqual(self.get(limit.format("intel-rapl-mmio")), "28000000")
+        self.assertEqual(self.get(limit.format("intel-rapl")), "64000000")  # never lowered
+        self.assertEqual(horn.change([], None), {})
+        self.assertEqual(self.get(card + "/gt_max_freq_mhz"), "900")
+        self.assertEqual(self.get(card + "/gt/gt0/slpc_power_profile"), "power_saving")
+        self.assertEqual(self.get(limit.format("intel-rapl-mmio")), "20000000")
+
+    def test_integrated_or_not(self):
+        self.card(0, "0000:00:02.0", "0x8086", "0x46a6")
+        self.card(1, "0000:03:00.0", "0x8086", "0x56a0")  # Arc
+        self.card(2, "0000:04:00.0", "0x1002", "0x15bf", 4 << 30)
+        self.card(3, "0000:05:00.0", "0x1002", "0x744c", 24 << 30, True)
+        self.assertEqual({c.device: c.integrated for c in horn.graphics_cards()},
+                         {"0x46a6": True, "0x56a0": False, "0x15bf": True, "0x744c": False})
+        self.assertFalse(horn.only_integrated())
+        self.assertTrue(horn.in_profile(horn.BY_ID["cpu-pin-clock"], "extreme"))
+
+    def test_amd_laptop_panel(self):
+        path = "/sys/class/drm/card1-eDP-1/amdgpu/panel_power_savings"
+        self.put(path, "3")
+        horn.change(["amd-panel"])
+        self.assertEqual(self.get(path), "0")
+        horn.change([], None)
+        self.assertEqual(self.get(path), "3")
+
+    def test_disabled_amd_pstate_is_not_offered(self):
+        self.put("/sys/devices/system/cpu/amd_pstate/status", "disable")
+        self.assertEqual(horn.targets(horn.BY_ID["amd-pstate"]), [])
+
     def test_cpu_list(self):
         self.assertEqual(horn.cpu_list("\n"), set())
         self.assertEqual(horn.cpu_list("0-2,8\n"), {0, 1, 2, 8})

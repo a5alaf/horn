@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.3"
+VERSION = "1.0.4"
 BUGS_URL = "https://github.com/a5alaf/horn/issues/new"
 ROOT = ""  # tests point this at a fake system tree
 STATE = {  # desktop tweaks belong to one user and never need root
@@ -56,6 +56,12 @@ OWN_FILES = {
     "/etc/environment.d/90-horn-privacy.conf":
         "DO_NOT_TRACK=1\nDOTNET_CLI_TELEMETRY_OPTOUT=1\nPOWERSHELL_TELEMETRY_OPTOUT=1\n"
         "HOMEBREW_NO_ANALYTICS=1\nNEXT_TELEMETRY_DISABLED=1\n",
+    "/etc/systemd/sleep.conf.d/90-horn.conf":
+        "[Sleep]\nAllowSuspend=no\nAllowHibernation=no\nAllowHybridSleep=no\n"
+        "AllowSuspendThenHibernate=no\n",
+    # Services and desktop sessions get the limit from systemd, SSH and console logins from PAM.
+    "/etc/systemd/system.conf.d/90-horn.conf": "[Manager]\nDefaultLimitMEMLOCK=infinity\n",
+    "/etc/security/limits.d/90-horn.conf": "* soft memlock unlimited\n* hard memlock unlimited\n",
 }
 KWIN = ("org.kde.KWin", "/org/kde/KWin/InputDevice")
 
@@ -158,14 +164,35 @@ def write_file(name, value):
         file.unlink(missing_ok=True)
 
 
+def nvidia_clock_note(gpu):
+    return Path(f"{ROOT}/run/horn/nvidia-clock-{gpu}")
+
+
 def read_nvidia(name):
     gpu, key = name.split(":")
+    if key == "clock":
+        # The driver cannot report a clock lock, so Horn notes its own. /run is emptied at reboot,
+        # and so is the lock.
+        try:
+            return nvidia_clock_note(gpu).read_text()
+        except FileNotFoundError:
+            return "auto"
     return tool("nvidia-smi", "-i", gpu, f"--query-gpu={key}",
                 "--format=csv,noheader,nounits").strip()
 
 
 def write_nvidia(name, value):
     gpu, key = name.split(":")
+    if key == "clock":
+        note = nvidia_clock_note(gpu)
+        if value == "auto":
+            tool("nvidia-smi", "-i", gpu, "-rgc")
+            note.unlink(missing_ok=True)
+        else:
+            tool("nvidia-smi", "-i", gpu, "-lgc", f"{value},{value}")
+            note.parent.mkdir(parents=True, exist_ok=True)
+            note.write_text(value)
+        return
     if key == "persistence_mode":
         return tool("nvidia-smi", "-i", gpu, "-pm", "1" if value == "Enabled" else "0")
     return tool("nvidia-smi", "-i", gpu, "-pl", value)
@@ -488,18 +515,162 @@ def wired(key, value):
     return find
 
 
-def nvidia():
-    if ROOT or not has_tool("nvidia-smi"):
-        return []
+AMD, NVIDIA, INTEL = "0x1002", "0x10de", "0x8086"
+
+
+@dataclass(frozen=True)
+class Card:
+    vendor: str
+    device: str
+    address: str
+    memory: int
+    integrated: bool  # built into the processor, sharing its power and memory
+
+
+def graphics_cards():
+    """AMD first, then real cards before integrated graphics, then most video memory."""
+    cards = []
+    for p in paths("/sys/class/drm/card[0-9]*/device/vendor"):
+        if "-" in p.split("/")[4]:
+            continue  # card1-DP-1 is a connector, not a card
+        folder = os.path.dirname(p)
+        try:
+            vendor, device = read(p), read(folder + "/device")
+        except OSError:
+            continue
+        try:
+            memory = int(read(folder + "/mem_info_vram_total"))
+        except (OSError, ValueError):
+            memory = 0
+        address = os.path.basename(os.path.realpath(ROOT + folder))
+        if vendor == INTEL:
+            integrated = address == "0000:00:02.0"  # always this slot, and never an Arc card
+        else:
+            # amdgpu leaves these two counters out for graphics inside a processor.
+            integrated = vendor == AMD and not any(
+                os.path.exists(f"{ROOT}{folder}/{f}") for f in ("mem_busy_percent", "pcie_bw"))
+        cards.append(Card(vendor, device, address, memory, integrated))
+    return sorted(cards, key=lambda c: (c.vendor != AMD, c.integrated, -c.memory))
+
+
+def has_card(vendor):
+    return any(c.vendor == vendor for c in graphics_cards())
+
+
+def only_integrated():
+    cards = graphics_cards()
+    return bool(cards) and all(c.integrated for c in cards)
+
+
+def chip_power():
+    """The long-term limit of the whole processor, raised to what its maker rates it for."""
     out = []
-    rows = tool("nvidia-smi", "--query-gpu=index,power.max_limit",
-                "--format=csv,noheader,nounits").splitlines()
-    for row in rows:
-        gpu, limit = (c.strip() for c in row.split(","))
-        out.append((f"nvidia:{gpu}:persistence_mode", "Enabled"))
-        if re.fullmatch(r"[\d.]+", limit):
-            out.append((f"nvidia:{gpu}:power.limit", limit))
+    for p in paths("/sys/class/powercap/intel-rapl*:0/constraint_0_power_limit_uw"):
+        folder = os.path.dirname(p)
+        try:
+            if (read(folder + "/name").startswith("package")
+                    and read(folder + "/constraint_0_name") == "long_term"):
+                rated = int(read(folder + "/constraint_0_max_power_uw"))
+                if rated > 0:
+                    out += at_least(p, rated)()  # some firmware already allows more
+        except (OSError, ValueError):
+            pass
     return out
+
+
+def asus_limits(*names):
+    """ASUS gaming laptops: limits kept by the firmware, raised to the maximum ASUS allows."""
+    def find():
+        out = []
+        for name in names:
+            folder = "/sys/class/firmware-attributes/asus-armoury/attributes/" + name
+            try:
+                out += at_least(folder + "/current_value", int(read(folder + "/max_value")))()
+            except (OSError, ValueError):
+                pass
+        return out
+    return find
+
+
+def arc_power():
+    out = []
+    for p in paths("/sys/class/drm/card[0-9]/device/hwmon/hwmon*/power1_max"):
+        try:
+            if read(p) != "0":  # 0 means there is no limit
+                out += at_least(p, int(read(os.path.dirname(p) + "/power1_rated_max")))()
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def pci_sleep(graphics):
+    """Power switches of the graphics cards, or of every other PCI device."""
+    def find():
+        out = []
+        for p in paths("/sys/bus/pci/devices/*/power/control"):
+            try:
+                kind = read(p.replace("/power/control", "/class"))
+            except OSError:
+                kind = ""
+            if kind.startswith("0x03") == graphics:
+                out.append((p, "on"))
+        return out
+    return find
+
+
+def is_laptop():
+    try:
+        return read("/sys/class/dmi/id/chassis_type") in ("8", "9", "10", "14", "31", "32")
+    except OSError:
+        return False
+
+
+def nvidia_boost():
+    return units("on", "nvidia-powerd.service")() if is_laptop() else []
+
+
+def amd_pstate():
+    path = CPU + "/amd_pstate/status"
+    try:
+        # From "disable" the driver may lack firmware support, so that needs the boot flag.
+        return [(path, "active")] if read(path) in ("passive", "guided", "active") else []
+    except OSError:
+        return []
+
+
+def amd_power_cap():
+    out = []
+    for p in paths("/sys/class/drm/card[0-9]*/device/hwmon/hwmon*/power1_cap"):
+        try:
+            limit = read(p + "_max")
+            if read(p.split("/hwmon/")[0] + "/vendor") == AMD and int(limit) > 0:
+                out.append((p, limit))
+        except (OSError, ValueError):
+            pass
+    return out
+
+
+def nvidia_query(key):
+    """[(card number, value)]. Laptops answer [N/A] where the firmware owns a setting."""
+    if not has_tool("nvidia-smi"):
+        return []
+    rows = tool("nvidia-smi", f"--query-gpu=index,{key}", "--format=csv,noheader,nounits")
+    return [[c.strip() for c in row.split(",")] for row in rows.splitlines()]
+
+
+def nvidia_clock():
+    return [(f"nvidia:{gpu}:clock", mhz) for gpu, mhz in nvidia_query("clocks.max.graphics")
+            if mhz.isdigit()]
+
+
+def nvidia_persistence():
+    return [(f"nvidia:{gpu}:persistence_mode", "Enabled")
+            for gpu, _ in nvidia_query("persistence_mode")]
+
+
+def nvidia_power():
+    return [(f"nvidia:{gpu}:power.limit", limit) for gpu, limit in nvidia_query("power.max_limit")
+            if re.fullmatch(r"[\d.]+", limit)]
 
 
 def desktop(kde=(), gnome=()):
@@ -554,6 +725,14 @@ TWEAKS = [
           join(each("/sys/module/usbcore/parameters/autosuspend", "-1"),
                each("/sys/bus/usb/devices/*/power/control", "on"))),
 
+    # Before the governor: changing the driver resets it.
+    Tweak("amd-pstate", "CPU", "AMD: CPU picks its own clocks",
+          "Ryzen: switches the amd-pstate driver to active mode, so the processor reacts to load "
+          "faster than the kernel can.", 1, amd_pstate),
+    Tweak("amd-x3d", "CPU", "AMD: prefer 3D V-Cache cores",
+          "Ryzen X3D chips with two core groups: programs go to the group with the large cache "
+          "first. Best for most games. Programs that only need clock speed can get slower.", 2,
+          each("/sys/bus/platform/drivers/amd_x3d_vcache/*/amd_x3d_mode", "cache")),
     Tweak("cpu-performance", "CPU", "Performance governor",
           "CPU governor, energy preference and firmware profile all set to performance.", 2,
           # Order matters: intel_pstate rejects some energy values until the governor is set.
@@ -564,7 +743,8 @@ TWEAKS = [
                        "preference", "available_preferences"))),
     Tweak("cpu-boost", "CPU", "Turbo boost on",
           "Makes sure turbo clocks are allowed.", 1,
-          join(each(CPU + "/intel_pstate/no_turbo", "0"), each(CPU + "/cpufreq/boost", "1"))),
+          join(each(CPU + "/intel_pstate/no_turbo", "0"), each(CPU + "/cpufreq/boost", "1"),
+               each(CPU + "/cpufreq/policy*/boost", "1"))),
     Tweak("cpu-pin-clock", "CPU", "Hold maximum clock",
           "Minimum frequency = maximum frequency. Hot and loud; can throttle a laptop and end "
           "up slower.", 3,
@@ -645,21 +825,61 @@ TWEAKS = [
           "The drive stays out of its slow power states. Uses more battery.", 2,
           each("/sys/class/nvme/nvme*/power/pm_qos_latency_tolerance_us", "0")),
 
+    Tweak("intel-gpu", "GPU", "Intel: full graphics speed range",
+          "Integrated and Arc: removes any cap below the chip's top graphics clock or an Arc "
+          "card's rated power, and leaves the power-saving profile.", 1,
+          join(copy_from("/sys/class/drm/card[0-9]/gt_max_freq_mhz", "gt_RP0_freq_mhz"),
+               copy_from("/sys/class/drm/card[0-9]/gt_boost_freq_mhz", "gt_RP0_freq_mhz"),
+               menu("/sys/class/drm/card[0-9]/gt/gt*/slpc_power_profile", "base"),
+               # 1 would let the clock drop below its efficient point.
+               each("/sys/class/drm/card[0-9]/gt/gt*/slpc_ignore_eff_freq", "0"),
+               copy_from("/sys/class/drm/card[0-9]/device/tile*/gt*/freq0/max_freq", "rp0_freq"),
+               menu("/sys/class/drm/card[0-9]/device/tile*/gt*/freq0/power_profile", "base"),
+               arc_power)),
+    Tweak("chip-power", "GPU", "Integrated: full rated chip power",
+          "The processor and its built-in graphics share one power limit, and laptop makers often "
+          "set it low. Intel: raises the long-term limit to the chip's rating. ASUS gaming laptops, "
+          "AMD too: raises the limits to the maximum ASUS allows. Hotter and louder; heat "
+          "protection stays on.", 3,
+          join(chip_power, asus_limits("ppt_pl1_spl", "ppt_pl2_sppt", "ppt_pl3_fppt"))),
+    Tweak("amd-panel", "GPU", "AMD integrated: no screen power saving",
+          "Laptops: stops the driver dimming the backlight and changing colours to save "
+          "battery.", 2, each("/sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings", "0")),
     Tweak("gpu-clock", "GPU", "Hold high GPU clocks",
-          "AMD: high performance level. Intel: minimum clock = maximum. Hot; on integrated "
-          "graphics it takes power away from the CPU.", 3,
+          "AMD: high performance level. Intel: minimum clock = maximum. Works on cards and on "
+          "integrated graphics, where it takes power away from the CPU. Hot.", 3,
           join(each("/sys/class/drm/card[0-9]/device/power_dpm_force_performance_level", "high"),
                copy_from("/sys/class/drm/card[0-9]/gt_min_freq_mhz", "gt_RP0_freq_mhz"),
                copy_from("/sys/class/drm/card[0-9]/device/tile*/gt*/freq0/min_freq", "rp0_freq"))),
+    Tweak("amd-power", "GPU", "AMD: full power limit",
+          "Raises a Radeon card's power limit to the maximum its firmware allows. Hotter and "
+          "louder.", 3, amd_power_cap),
+    Tweak("nvidia-persist", "GPU", "NVIDIA: driver stays loaded",
+          "Programs that use the card start faster, such as AI models. Uses a little more power "
+          "when idle.", 2, nvidia_persistence),
     Tweak("nvidia-power", "GPU", "NVIDIA at full power limit",
-          "Keeps the driver loaded and raises the power limit to the maximum the card allows. "
-          "Hotter and louder.", 3, nvidia),
+          "Raises the power limit to the maximum the card allows. Many laptops do not allow it. "
+          "Hotter and louder.", 3, nvidia_power),
+    Tweak("nvidia-clock", "GPU", "NVIDIA: hold maximum clock",
+          "Locks the graphics clock to the card's maximum, on desktops and laptops. The card still "
+          "slows down when it gets too hot or reaches its power limit. Hot, and a large battery "
+          "cost.", 3, nvidia_clock),
+    Tweak("nvidia-boost", "GPU", "NVIDIA laptops: Dynamic Boost",
+          "Starts NVIDIA's own service, which moves power from the processor to the graphics card "
+          "when a game needs it. RTX 30 series and newer.", 2, nvidia_boost),
+    Tweak("nvidia-laptop", "GPU", "NVIDIA in ASUS laptops: full graphics power",
+          "Raises the card's power, its Dynamic Boost share and its temperature target to the "
+          "maximum ASUS allows. Hotter and louder.", 3,
+          asus_limits("nv_tgp", "nv_dynamic_boost", "nv_temp_target")),
+    Tweak("gpu-sleep", "GPU", "No graphics card sleep",
+          "AMD, Intel and NVIDIA: a laptop's second graphics card never switches off, so games "
+          "start without a wake-up delay. Large battery cost.", 3, pci_sleep(True)),
     Tweak("pcie", "GPU", "No PCIe link sleep",
           "Links to the GPU, SSD and network card stay at full power.", 2,
           menu("/sys/module/pcie_aspm/parameters/policy", "performance")),
     Tweak("pci-sleep", "GPU", "No PCI device sleep",
-          "Runtime power management off for every PCI device. Large battery cost.", 3,
-          each("/sys/bus/pci/devices/*/power/control", "on")),
+          "Runtime power management off for every PCI device except graphics cards, which have "
+          "their own switch. Large battery cost.", 3, pci_sleep(False)),
     Tweak("audio-sleep", "GPU", "No audio chip sleep",
           "No pop or delay when sound starts.", 1,
           each("/sys/module/snd_hda_intel/parameters/power_save", "0")),
@@ -733,15 +953,97 @@ TWEAKS = [
                   gnome=[("org.gnome.desktop.privacy|send-software-usage-stats", "false"),
                          ("org.gnome.desktop.privacy|report-technical-problems", "false")]),
           "user"),
+
+    Tweak("srv-memlock", "Server", "AI: models may stay in memory",
+          "Lets programs lock any amount of memory, so options such as --mlock in llama.cpp work "
+          "and a model is never swapped out. A program that locks too much can freeze the PC. "
+          "Loads after a restart.", 2,
+          own_files((("systemctl",), "/etc/systemd/system.conf.d/90-horn.conf"),
+                    (None, "/etc/security/limits.d/90-horn.conf"))),
+    Tweak("srv-udp", "Server", "Game servers: larger UDP buffers",
+          "1 MB for programs that do not ask for a size. Fewer lost packets when many players are "
+          "active. Restart the server program to use it.", 1,
+          join(at_least(SYSCTL + "net/core/rmem_default", 1 << 20),
+               at_least(SYSCTL + "net/core/wmem_default", 1 << 20),
+               at_least(SYSCTL + "net/ipv4/udp_rmem_min", 16384),
+               at_least(SYSCTL + "net/ipv4/udp_wmem_min", 16384))),
+    Tweak("srv-connections", "Server", "Longer connection queues",
+          "Bursts of players or API requests wait in line instead of being refused. Restart the "
+          "server program to use it.", 1,
+          join(at_least(SYSCTL + "net/core/somaxconn", 65535),
+               at_least(SYSCTL + "net/ipv4/tcp_max_syn_backlog", 8192),
+               at_least(SYSCTL + "net/netfilter/nf_conntrack_max", 262144))),
+    Tweak("srv-files", "Server", "Higher file limits",
+          "More watched files and more disk requests at once, for containers, databases and game "
+          "panels.", 1,
+          join(at_least(SYSCTL + "fs/inotify/max_user_watches", 1048576),
+               at_least(SYSCTL + "fs/inotify/max_user_instances", 8192),
+               at_least(SYSCTL + "fs/aio-max-nr", 1048576))),
+    Tweak("srv-awake", "Server", "Never sleep",
+          "Blocks suspend and hibernation, so the server stays reachable. A laptop also stays on "
+          "with the lid closed: do not put it in a bag. The battery can run empty.", 2,
+          own_files((("systemctl",), "/etc/systemd/sleep.conf.d/90-horn.conf"))),
 ]
 BY_ID = {t.id: t for t in TWEAKS}
-PROFILES = {"safe": 1, "gaming": 2, "extreme": 3}
+PROFILES = {"safe": 1, "gaming": 2, "extreme": 3, "server": None}  # highest level, or a list
+# Steady speed around the clock: nothing that runs hot, risks a crash or only helps games.
+SERVER = {"amd-pstate", "cpu-performance", "cpu-boost", "split-lock", "best-cores", "io-boost",
+          "hugepages", "swap", "mem-stalls", "writeback", "zswap", "max-maps", "io-scheduler",
+          "read-ahead", "trim", "intel-gpu", "nvidia-persist", "bbr", "tcp", "net-buffers",
+          "nic-eee", "wifi-sleep", "srv-memlock", "srv-udp", "srv-connections", "srv-files",
+          "srv-awake"}
+
+
+def belongs(tweak, name):
+    if name == "server":
+        return tweak.id in SERVER
+    return tweak.group != "Server" and tweak.level <= PROFILES[name]
+
+
+def in_profile(tweak, name):
+    """Whether a profile turns a tweak on here. Single switches can still turn on anything."""
+    if name == "server":
+        # A laptop that cannot sleep may overheat in a bag, so that needs a choice of its own.
+        return belongs(tweak, name) and not (tweak.id == "srv-awake" and is_laptop())
+    if tweak.id.startswith("nvidia-") and has_card(AMD):
+        return False  # AMD first
+    if tweak.id == "cpu-pin-clock" and only_integrated():
+        return False  # the processor would take the power that its own graphics need
+    return belongs(tweak, name)
+
 
 # Horn only shows these. A mistake in bootloader config can stop a machine booting.
 BOOT_FLAGS = [
     ("mitigations=off", "Turns off CPU vulnerability protections. The gain is large on older CPUs "
      "and small on new ones. DANGER: web pages and other programs may be able to read your "
      "passwords from memory."),
+    ("amd_pstate=active", "AMD Zen 2 and newer only: the CPU picks its own clocks."),
+    ("amdgpu.runpm=0", "AMD: the graphics card never switches itself off. No wake-up delay, but a "
+     "large battery cost on laptops."),
+    ("amdgpu.ppfeaturemask=0xffffffff", "AMD: unlocks clock and voltage controls for tools such as "
+     "LACT and CoreCtrl. It does nothing alone, and wrong values there can crash the card."),
+    ("amdgpu.dcdebugmask=0x10", "AMD integrated: no panel self-refresh. Try it if a laptop screen "
+     "stutters or flickers. Uses more battery."),
+    ("amdgpu.abmlevel=0", "AMD integrated: the driver never dims a laptop screen to save power."),
+    ("amdgpu.sg_display=0", "AMD integrated: keeps the screen image in reserved video memory. Try it "
+     "if the screen flickers or turns white."),
+    ("amdgpu.aspm=0", "AMD: no link power saving inside the graphics driver. Uses more battery."),
+    ("i915.enable_psr=0", "Intel integrated: no panel self-refresh. Try it if a laptop screen "
+     "stutters or flickers. Uses more battery."),
+    ("i915.enable_dc=0", "Intel: no display sleep states. Try it if the screen stutters after being "
+     "idle. Uses more battery."),
+    ("i915.enable_fbc=0", "Intel: no screen image compression. Try it if you see broken lines or "
+     "flicker. Uses more battery."),
+    ("i915.mitigations=off", "Intel: turns off the graphics driver's security protections. Mostly "
+     "matters on older chips. DANGER: programs may be able to read each other's graphics data."),
+    ("xe.enable_psr=0", "Intel with the newer xe driver: no panel self-refresh. Try it if a laptop "
+     "screen stutters or flickers. Uses more battery."),
+    ("nvidia.NVreg_DynamicPowerManagement=0x00", "NVIDIA laptops: the card never switches itself "
+     "off. No wake-up delay, but a large battery cost."),
+    ("nvidia.NVreg_EnableGpuFirmware=0", "NVIDIA: runs driver work on the processor instead of the "
+     "card. Try it if the desktop stutters. It only works with the closed kernel module."),
+    ("nvidia.NVreg_EnableResizableBar=1", "NVIDIA: the driver asks for access to all video memory at "
+     "once. It needs Above 4G Decoding in the BIOS. Remove it if the PC does not start properly."),
     ("preempt=full", "Full preemption from the first second of boot."),
     ("nowatchdog", "Never starts the lockup watchdogs."),
     ("split_lock_detect=off", "No split-lock trap at all."),
@@ -751,10 +1053,25 @@ BOOT_FLAGS = [
     ("audit=0", "Turns off the audit system. Security logging tools stop working."),
     ("init_on_alloc=0", "The kernel stops clearing memory before use. Faster, but it removes a "
      "protection against memory bugs."),
-    ("amd_pstate=active", "AMD Zen 2 and newer only: the CPU picks its own clocks."),
     ("nvme_core.default_ps_max_latency_us=0", "Keeps NVMe drives out of power saving from boot."),
     ("usbcore.autosuspend=-1", "Keeps every USB device awake from boot."),
 ]
+
+
+def boot_flags():
+    """The flags for this machine: graphics driver flags only show when that driver is loaded."""
+    def fits(flag):
+        driver = flag.split(".")[0]
+        return (driver not in ("amdgpu", "i915", "xe", "nvidia")
+                or os.path.exists(f"{ROOT}/sys/module/{driver}"))
+    out = [(flag, info) for flag, info in BOOT_FLAGS if fits(flag)]
+    if any(c.vendor == AMD and c.integrated for c in graphics_cards()):
+        total = re.search(r"MemTotal:\s+(\d+)", Path(ROOT + "/proc/meminfo").read_text())
+        pages = int(total[1]) * 3 // 4 // (os.sysconf("SC_PAGE_SIZE") // 1024)
+        out.append((f"ttm.pages_limit={pages}", "AMD integrated: graphics may use up to 75% of this "
+                    "PC's memory, so larger AI models fit. The usual limit is about half. Other "
+                    "programs can run out of memory while a model is loaded."))
+    return out
 
 
 def targets(tweak):
@@ -942,13 +1259,52 @@ def own_processes(names):
             pass
 
 
-def run_game(cmd, no_vsync=False, pin=False, pause=()):
+def pick_card(cards, any_card=False):
+    """The card a game should move to, or None to leave the choice to the system."""
+    if len(cards) < 2:
+        return None
+    if cards[0].vendor == AMD and not any_card:
+        return cards[0]
+    # Laptops start games on the slow graphics inside the processor unless told otherwise.
+    real = [c for c in cards if not c.integrated and not (any_card and c.vendor == AMD)]
+    return real[0] if real and len(real) < len(cards) else None
+
+
+def card_env(user_env, any_card=False):
+    """Variables for the card a game runs on. An AMD card always wins over other brands."""
+    cards = graphics_cards()
+    env = {}
+    if has_card(AMD):
+        env["AMD_VULKAN_ICD"] = "RADV"  # Mesa's driver, where AMD's own is installed as well
+    if has_card(NVIDIA) and (any_card or not has_card(AMD)):
+        env.update({"__GL_MaxFramesAllowed": "1",  # do not queue finished frames
+                    "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1"})
+    # Tools such as prime-run set these: then the user already chose a card.
+    chosen = {"DRI_PRIME", "MESA_VK_DEVICE_SELECT", "__NV_PRIME_RENDER_OFFLOAD"} & set(user_env)
+    card = None if chosen else pick_card(cards, any_card)
+    if not card:
+        return env
+    if card.vendor == NVIDIA and os.path.exists(ROOT + "/sys/module/nvidia"):
+        env.update({"__NV_PRIME_RENDER_OFFLOAD": "1", "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
+                    "__VK_LAYER_NV_optimus": "NVIDIA_only"})
+        return env
+    env.update({
+        "DRI_PRIME": "pci-" + re.sub(r"[:.]", "_", card.address),
+        "MESA_VK_DEVICE_SELECT": f"{card.vendor[2:]}:{card.device[2:]}",
+        # Show Vulkan games only this card. Many pick "the discrete one" by themselves.
+        "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE": "1",
+    })
+    if has_card(NVIDIA):
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "mesa"
+    return env
+
+
+def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
     """Run cmd with priority over other programs. Needs no root and ends with the game."""
     game_env = {
-        "__GL_MaxFramesAllowed": "1",  # NVIDIA: do not queue finished frames
-        "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
         "MESA_SHADER_CACHE_MAX_SIZE": "12G",
         "mesa_glthread": "true",
+        **card_env(os.environ, any_card),
     }
     if no_vsync:
         game_env.update(vblank_mode="0", __GL_SYNC_TO_VBLANK="0",
@@ -1167,7 +1523,7 @@ def main():
     sub.add_parser("list", help="show every tweak and its state")
     p = sub.add_parser("plan", help="show what a tweak or profile would write; changes nothing")
     p.add_argument("names", nargs="+")
-    p = sub.add_parser("on", help="turn on tweaks or a profile (safe, gaming, extreme)")
+    p = sub.add_parser("on", help="turn on tweaks or a profile (safe, gaming, extreme, server)")
     p.add_argument("names", nargs="+")
     p = sub.add_parser("off", help="revert the named tweaks")
     p.add_argument("names", nargs="+")
@@ -1179,6 +1535,8 @@ def main():
     p = sub.add_parser("run", help="run a game with priority. Steam: horn run -- %%command%%")
     p.add_argument("--no-vsync", action="store_true", help="show frames at once; may tear")
     p.add_argument("--pin", action="store_true", help="use only the fastest cores")
+    p.add_argument("--any-card", action="store_true",
+                   help="prefer another graphics card over the AMD one")
     p.add_argument("--pause", action="append", default=[], metavar="PROCESS",
                    help="freeze this program of yours until the game ends (repeatable)")
     p.add_argument("game", nargs=argparse.REMAINDER, metavar="-- COMMAND")
@@ -1206,15 +1564,15 @@ def main():
     ids = []
     for name in getattr(args, "names", []):
         if name in PROFILES:
-            ids += [t.id for t in TWEAKS if t.level <= PROFILES[name]
-                    and (args.cmd == "off" or targets(t))]
+            ids += [t.id for t in TWEAKS if (belongs(t, name) if args.cmd == "off"
+                                             else in_profile(t, name) and targets(t))]
         elif name in BY_ID:
             ids.append(name)
         else:
             ap.error(f"unknown tweak or profile: {name}")
 
     if args.cmd == "run":
-        sys.exit(run_game(args.game, args.no_vsync, args.pin, args.pause))
+        sys.exit(run_game(args.game, args.no_vsync, args.pin, args.pause, args.any_card))
     if args.cmd == "measure":
         print("Late by: median %.0f µs, p99 %.0f µs, worst %.0f µs" % measure())
         return

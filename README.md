@@ -13,12 +13,12 @@ Download a package from [Releases](https://github.com/a5alaf/horn/releases).
 
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.3-1-any.pkg.tar.zst` |
-| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.3_all.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.3-1.noarch.rpm` |
-| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.3-1.noarch.rpm` |
-| Any, no install | `chmod +x Horn-1.0.3-x86_64.AppImage`, then run it |
-| Any, from source | unpack `horn-1.0.3.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.4-1-any.pkg.tar.zst` |
+| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.4_all.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.4-1.noarch.rpm` |
+| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.4-1.noarch.rpm` |
+| Any, no install | `chmod +x Horn-1.0.4-x86_64.AppImage`, then run it |
+| Any, from source | unpack `horn-1.0.4.tar.gz`, then `./install.sh` |
 
 Horn needs Python 3.9+, GTK 4.12+, PyGObject and polkit. Packages install them for you.
 The AppImage is small because it uses the Python and GTK already on your system, so they must be there.
@@ -32,7 +32,8 @@ Open Horn, pick a profile or single tweaks, and press Apply.
 
 - **Safe**: no real downside.
 - **Gaming**: Safe plus tweaks that cost battery, heat or a small feature.
-- **Extreme**: everything. Hot, and it can make a laptop slower through throttling. Also turns off printing.
+- **Extreme**: everything except the Server page. Hot, and it can make a laptop slower through throttling. Also turns off printing.
+- **Server**: for AI models, game servers and other programs that run around the clock.
 
 The same from a terminal:
 
@@ -60,8 +61,68 @@ For Steam, put this in a game's launch options:
 horn run -- %command%
 ```
 
-Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only) and `--pause NAME`, which freezes one of
+Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only), `--any-card` and `--pause NAME`, which freezes one of
 your programs until the game ends.
+
+### Servers: AI models and game hosting
+
+The **Server** profile is for a PC that runs programs around the clock: LLMs (Ollama, llama.cpp, vLLM), other AI tools,
+game servers (Minecraft, Palworld, CS2), databases and containers. It picks steady speed and leaves out everything that
+runs hot, risks a crash or only helps games.
+
+- **AI:** models may stay locked in memory, large memory pages, faster model loading from disk, NVIDIA driver stays
+  loaded.
+- **Game servers:** larger UDP buffers, longer connection queues, no network card or Wi-Fi sleep.
+- **All servers:** higher file limits, processor in performance mode, no suspend. On a laptop the profile leaves
+  "Never sleep" off, because a closed laptop that stays on can overheat in a bag. You can turn it on yourself.
+- **AMD integrated graphics:** Boot flags shows a flag, calculated for your PC, that lets graphics use 75% of memory for
+  larger models.
+
+To give one server priority over other programs, and keep it on the fastest cores, start it through Horn:
+
+```
+horn run --pin -- llama-server -m model.gguf --mlock
+```
+
+Tick "Keep after reboot", or run `sudo horn persist on`. Otherwise the kernel settings are gone after a restart.
+
+Pressing a profile replaces the current choice. To use two together: `sudo horn on gaming server`.
+
+Horn does not open ports or make a server safe to expose. Keep a private server on `127.0.0.1`.
+
+### Which graphics card runs the game
+
+Games started through Horn move to the better card by themselves:
+
+| Machine | Card used |
+|---|---|
+| AMD card plus anything else | AMD |
+| Intel integrated + NVIDIA (most gaming laptops) | NVIDIA |
+| Intel integrated + Intel Arc | Arc |
+| AMD integrated + NVIDIA | **AMD integrated**, which is usually slower. See below |
+
+Horn favours AMD over NVIDIA. If your AMD graphics are the small ones built into the processor, turn off "Use the AMD
+graphics card" on the Games page, or use `horn run --any-card -- COMMAND`. The game then runs on the NVIDIA card.
+The profiles also skip the NVIDIA tweaks when an AMD card is present. You can still turn them on one by one.
+
+Horn leaves your choice alone if you already picked a card, for example with `prime-run`. To save battery on a laptop,
+use `DRI_PRIME=0 horn run -- COMMAND`.
+
+### Graphics tweaks
+
+| | Desktop cards | Laptops and integrated graphics |
+|---|---|---|
+| **AMD** | Full power limit, high clocks | High clocks, no screen power saving, full chip power (ASUS gaming laptops) |
+| **Intel** | Arc: full speed range, rated power, maximum clock | Full speed range, maximum clock, full rated chip power |
+| **NVIDIA** | Full power limit, maximum clock, short frame queue | Maximum clock, Dynamic Boost, full graphics power (ASUS gaming laptops) |
+
+- "No graphics card sleep" works for all three brands.
+- The Boot flags page adds driver flags for the graphics drivers your PC uses.
+- AMD processors also get the amd-pstate driver in active mode and 3D V-Cache cores first on X3D chips.
+- Power limits only go up to what the maker allows, and a higher limit is never lowered.
+- NVIDIA clock and power settings need NVIDIA's own driver. Many laptops lock the power limit in firmware.
+- If a PC has only integrated graphics, Extreme skips "Hold maximum clock". It would take power that the graphics need.
+- How much memory AMD integrated graphics may use is set in the BIOS, not in Horn.
 
 ### Before and after
 
@@ -77,6 +138,8 @@ when the mouse's own debounce is 0 ms. "Mouse debounce off" adds a `ModelBouncin
 
 It cannot bypass filtering inside the mouse. If one slow click starts to count as two, the switch is worn: turn it off.
 
+## What Horn covers
+
 | Purpose | In Horn |
 |---|---|
 | Maximum power mode | Performance governor, Turbo boost on, Hold maximum clock, No deep idle states |
@@ -84,7 +147,7 @@ It cannot bypass filtering inside the mouse. If one slow click starts to count a
 | Message-signalled interrupts | Nothing to do: Linux uses them by default |
 | Raw mouse input | Raw mouse movement, Mouse debounce off, Fastest USB polling |
 | Network and Nagle's algorithm | BBR, Faster TCP, Larger network buffers, three network card tweaks, No Wi-Fi sleep |
-| NVIDIA | NVIDIA at full power limit, shorter frame queue in `horn run` |
+| NVIDIA | The NVIDIA tweaks above, shorter frame queue in `horn run` |
 | Presentation delay | `horn run --no-vsync` |
 | Storage and memory | the Storage and Memory pages |
 | Background activity | the Background page and Startup apps |
@@ -99,7 +162,7 @@ It cannot bypass filtering inside the mouse. If one slow click starts to count a
   tweak as overridden, and Apply sets it again.
 - `mitigations=off` and `init_on_alloc=0` remove real security protections.
 - Many distributions already set some of these values. Horn says so on each tweak, and then turning it on gains nothing.
-- The NVIDIA and AMD tweaks have not been tested on real cards yet.
+- The AMD, NVIDIA, Intel Arc and ASUS laptop features have only been tested on simulated hardware, not on real chips and cards yet.
 
 ## Remove
 
@@ -121,6 +184,16 @@ from using it. It is provided as is, without warranty; see the [license](LICENSE
 - how you installed Horn, and its version (`horn --version`)
 - the tweak or page involved, what you expected and what happened
 - the output of `horn list` and any error message
+
+## Suggestions
+
+Have an idea for Horn? [Raise an issue](https://github.com/a5alaf/horn/issues/new) or email
+[ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
+
+## Donate
+
+Horn is free and stays free. If you want to support it, Binance or Visa gift cards work. Email them to
+[ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
 
 ## Build and test
 

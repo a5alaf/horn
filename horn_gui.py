@@ -101,6 +101,8 @@ class Window(Gtk.ApplicationWindow):
         self.profiles = box(False, 6, *[button(n.capitalize(), lambda n=n: self.pick(n))
                                         for n in horn.PROFILES],
                             button("None", lambda: self.pick(None)))
+        self.profiles.get_last_child().get_prev_sibling().set_tooltip_text(
+            "For AI models, game servers and other programs that run around the clock")
         head.pack_start(self.profiles)
         self.set_titlebar(head)
 
@@ -171,9 +173,9 @@ class Window(Gtk.ApplicationWindow):
         return [i for i, sw in self.switches.items() if sw.get_active()]
 
     def pick(self, profile):
-        level = horn.PROFILES.get(profile, 0)
         for i, sw in self.switches.items():
-            sw.set_active(i in self.supported and horn.BY_ID[i].level <= level)
+            sw.set_active(profile is not None and i in self.supported
+                          and horn.in_profile(horn.BY_ID[i], profile))
 
     def refresh(self):
         saved = {i: old for scope in horn.STATE for i, old in horn.load(scope)["saved"].items()
@@ -295,13 +297,18 @@ class Window(Gtk.ApplicationWindow):
         self.no_vsync = Gtk.CheckButton(label="No vsync (lowest delay, may tear)")
         self.pin = Gtk.CheckButton(label="Only use the fastest cores",
                                    sensitive=horn.fast_cores() is not None)
+        self.prefer_amd = Gtk.CheckButton(label="Use the AMD graphics card", active=True)
+        self.prefer_amd.set_tooltip_text("Turn this off if the AMD graphics are the small ones "
+                                         "built into the processor and another card is faster.")
+        # Only a question when there is an AMD card and another one.
+        self.prefer_amd.set_visible(horn.has_card(horn.AMD) and len(horn.graphics_cards()) > 1)
         cards = [label("Games started through Horn get CPU and disk priority, exact timers, a "
                        "large shader cache and no screen blanking. It ends with the game and "
                        "needs no password.", "soft"),
-                 box(False, 18, self.no_vsync, self.pin),
+                 box(False, 18, self.prefer_amd, self.no_vsync, self.pin),
                  self.card(box(True, 4, label("Steam", "name"),
                                label("Paste this into a game's Properties, Launch options. It "
-                                     "follows the two boxes above.", "soft")),
+                                     "follows the boxes above.", "soft")),
                            button("Copy", lambda: self.get_clipboard().set(
                                shlex.join(self.game_command()) + " %command%")))]
         for name in horn.steam_games():
@@ -317,7 +324,8 @@ class Window(Gtk.ApplicationWindow):
     def game_command(self):
         program = ["horn"] if horn.has_tool("horn") else horn.self_command()
         return [*program, "run", *(["--no-vsync"] if self.no_vsync.get_active() else []),
-                *(["--pin"] if self.pin.get_active() else []), "--"]
+                *(["--pin"] if self.pin.get_active() else []),
+                *([] if self.prefer_amd.get_active() else ["--any-card"]), "--"]
 
     def play(self, app):
         args = [a for a in shlex.split(app.get_commandline()) if not a.startswith("%")]
@@ -498,7 +506,7 @@ class Window(Gtk.ApplicationWindow):
             current = []
         cards = [label("These only work from the kernel command line. Horn does not edit your "
                        "bootloader: copy the ones you want and add them yourself.", "soft")]
-        for flag, info in horn.BOOT_FLAGS:
+        for flag, info in horn.boot_flags():
             side = (label("Active", "tag", "l1", wrap=False) if flag in current
                     else button("Copy", lambda f=flag: self.get_clipboard().set(f)))
             cards.append(self.card(box(True, 4, label(flag, "name", selectable=True),
