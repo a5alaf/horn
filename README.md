@@ -7,7 +7,7 @@ Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
 <a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="20" alt="Green bug"> <b>Report Bugs</b></a>: found a bug? Tell us here.
 
-![Horn's Install apps page](docs/screenshot.png)
+![Horn's Battery page](docs/screenshot.png)
 
 ## Install
 
@@ -15,13 +15,13 @@ Download a package from [Releases](https://github.com/a5alaf/horn/releases).
 
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.5-1-x86_64.pkg.tar.zst` |
-| Debian, Ubuntu, Mint | `sudo apt install ./horn_1.0.5_amd64.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.5-1.x86_64.rpm` |
-| openSUSE | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.5-1.x86_64.rpm` |
-| Any, no install | `chmod +x Horn-1.0.5-x86_64.AppImage`, then run it |
-| Any, with install | unpack `horn-1.0.5-x86_64.tar.gz`, then `./install.sh` |
-| Any, from source | unpack `horn-1.0.5.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.6-1-x86_64.pkg.tar.zst` |
+| Debian, Ubuntu, Mint | `sudo apt install ./horn_1.0.6_amd64.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.6-1.x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.6-1.x86_64.rpm` |
+| Any, no install | `chmod +x Horn-1.0.6-x86_64.AppImage`, then run it |
+| Any, with install | unpack `horn-1.0.6-x86_64.tar.gz`, then `./install.sh` |
+| Any, from source | unpack `horn-1.0.6.tar.gz`, then `./install.sh` |
 
 Horn is compiled to native code and brings its own Python, GTK, fonts and C library. Nothing has to be installed first,
 and old systems work too. These things still come from your system:
@@ -39,12 +39,14 @@ Optional tools: `scxctl` (LAVD scheduler), `iw` (Wi-Fi), `ethtool` (wired networ
 
 ## Use
 
-Open Horn, pick a profile or single tweaks, and press Apply.
+Open Horn, pick a profile or single tweaks, and press Apply. **Revert all** turns off every tweak and puts
+your original settings back.
 
 - **Safe**: no real downside.
 - **Gaming**: Safe plus tweaks that cost battery, heat or a small feature.
-- **Extreme**: everything except the Server page. Hot, and it can make a laptop slower through throttling. Also turns off printing.
+- **Extreme**: everything except the Server and Battery pages. Hot, and it can make a laptop slower through throttling. Also turns off printing.
 - **Server**: for AI models, game servers and other programs that run around the clock.
+- **Battery**: for the longest time on one charge. The laptop gets slower.
 
 The same from a terminal:
 
@@ -92,6 +94,15 @@ command and asks before it installs anything.
 Horn uses your distribution's own package manager (pacman, apt, dnf or zypper), then the AUR through paru or yay on Arch,
 then Flathub. It never mixes in another distribution's package manager, because that can break a system. AUR packages
 are made by the community: read what paru or yay shows you before you agree. Horn makes none of these apps.
+
+### Battery life
+
+The **Battery** page is for laptops. The **Battery** profile turns on most of it: a processor, graphics, Wi-Fi, sound chip and
+idle devices that save energy, and fewer disk writes. Three tweaks stay off, because they have a clear downside: no turbo
+boost, sleeping PCIe links, and **Stop charging at 80%**, which protects the battery over the years but shortens each charge.
+
+Many battery tweaks are the opposite of a speed tweak. Turning one on turns the other off. They also stay on while the
+laptop is plugged in: Horn does not switch by itself. TLP and power-profiles-daemon do, and may overwrite some of these.
 
 ### Servers: AI models and game hosting
 

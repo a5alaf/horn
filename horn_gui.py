@@ -115,7 +115,9 @@ class Window(Gtk.ApplicationWindow):
         self.profiles = box(False, 6, *[button(n.capitalize(), lambda n=n: self.pick(n))
                                         for n in horn.PROFILES],
                             button("None", lambda: self.pick(None)))
-        self.profiles.get_last_child().get_prev_sibling().set_tooltip_text(
+        battery = self.profiles.get_last_child().get_prev_sibling()
+        battery.set_tooltip_text("For the longest time on one charge. The laptop gets slower")
+        battery.get_prev_sibling().set_tooltip_text(
             "For AI models, game servers and other programs that run around the clock")
         head.pack_start(self.profiles)
         self.set_titlebar(head)
@@ -127,7 +129,9 @@ class Window(Gtk.ApplicationWindow):
         self.keep.set_tooltip_text("Needs an installed package or install.sh")
         self.keep_handler = self.keep.connect("toggled", self.set_persistent)
         self.go = button("Apply", self.apply, "go")
-        foot = box(False, 14, self.status, self.keep, self.go)
+        self.undo = button("Revert all", self.revert_all)
+        self.undo.set_tooltip_text("Turns off every tweak and puts your original settings back")
+        foot = box(False, 14, self.status, self.keep, self.undo, self.go)
         foot.add_css_class("foot")
 
         # The list scrolls on small screens, so Report Bugs always stays visible below it.
@@ -186,13 +190,20 @@ class Window(Gtk.ApplicationWindow):
     def tweak_card(self, t):
         sw = Gtk.Switch(sensitive=t.id in self.supported)
         sw.update_property([Gtk.AccessibleProperty.LABEL], [t.title])
-        sw.connect("notify::active", lambda *_: self.count())
+        sw.connect("notify::active", lambda *_: self.switched(t.id))
         note = label("", "soft")
         self.switches[t.id], self.notes[t.id] = sw, note
         title = box(False, 10, label(t.title, "name", wrap=False),
                     label(LEVELS[t.level], "tag", f"l{t.level}", wrap=False,
                           valign=Gtk.Align.CENTER))
         return self.card(box(True, 4, title, label(t.info, "soft"), note), sw)
+
+    def switched(self, i):
+        if self.switches[i].get_active():
+            for other in horn.rivals([i]):
+                if other in self.switches:  # the window is still being built
+                    self.switches[other].set_active(False)
+        self.count()
 
     def chosen(self):
         return [i for i, sw in self.switches.items() if sw.get_active()]
@@ -231,6 +242,7 @@ class Window(Gtk.ApplicationWindow):
         chosen = set(self.chosen())
         n = len((chosen ^ self.active) | self.drifted | self.lost)
         self.go.set_sensitive(n > 0)
+        self.undo.set_sensitive(bool(self.active | self.lost))
         if self.lost and chosen == self.active | self.lost:
             self.status.set_text(f"{len(self.lost)} tweak{'s' * (len(self.lost) != 1)} went off at the "
                                  "restart. Press Apply to turn them on again.")
@@ -250,6 +262,10 @@ class Window(Gtk.ApplicationWindow):
             self.run_root(["set", *(i for i in self.chosen() if i in scopes["system"])])
         else:
             self.finish(0, "")
+
+    def revert_all(self):
+        self.pick(None)
+        self.apply()
 
     def apply_user(self):
         """Desktop settings belong to this user, so they are written here and not as root."""
@@ -303,7 +319,7 @@ class Window(Gtk.ApplicationWindow):
         self.idle()
         if code in (126, 127):  # pkexec: dismissed or not authorised; keep the user's choices
             self.pending_user = None
-            self.count()
+            self.count() if self.chosen() else self.refresh()  # after Revert all, show what is on
             self.status.set_text("Cancelled. Nothing changed.")
             return
         if self.pending_user is not None:
@@ -324,6 +340,7 @@ class Window(Gtk.ApplicationWindow):
         self.stack.set_sensitive(not busy)
         self.profiles.set_sensitive(not busy)
         self.go.set_sensitive(not busy)
+        self.undo.set_sensitive(not busy)
         self.keep.set_sensitive(not busy and horn.can_persist())
 
     # ----- games and startup apps -----

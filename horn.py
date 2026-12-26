@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.5"
+VERSION = "1.0.6"
 BUGS_URL = "https://github.com/a5alaf/horn/issues/new"
 # The folder of the standalone version, which is compiled and brings its own libraries.
 BUNDLE = os.path.dirname(os.path.realpath(__file__)) if "__compiled__" in globals() else None
@@ -289,6 +289,7 @@ WRITERS = {
     "kconf": write_kconf,
     "gset": lambda n, v: tool("gsettings", "set", *n.split("|"), v),
 }
+CHARGE = "/charge_control_"  # the battery's own chip remembers this one
 FORGOTTEN_AT_REBOOT = ("/", "wifi:", "scx:", "nvidia:", "eth:")
 
 
@@ -380,26 +381,71 @@ def copy_from(pattern, source):
     return find
 
 
-def offered(pattern, name, options):
-    """Offer "performance" where the sibling options file lists it."""
+def offered(pattern, name, options, value="performance"):
+    """Offer a value where the sibling options file lists it."""
     def find():
         out = []
         for p in paths(pattern):
             try:
-                if "performance" in read(p.removesuffix(name) + options).split():
-                    out.append((p, "performance"))
+                if value in read(p.removesuffix(name) + options).split():
+                    out.append((p, value))
             except OSError:
                 pass
         return out
     return find
 
 
-def platform_profile():
-    base = "/sys/firmware/acpi/platform_profile"
-    try:
-        return [(base, "performance")] if "performance" in read(base + "_choices").split() else []
-    except OSError:
-        return []
+def platform_profile(*values):
+    """The first of these firmware profiles that the machine has."""
+    def find():
+        base = "/sys/firmware/acpi/platform_profile"
+        try:
+            choices = read(base + "_choices").split()
+        except OSError:
+            return []
+        return [(base, v) for v in values if v in choices][:1]
+    return find
+
+
+def on_battery_pc(find):
+    return lambda: find() if paths("/sys/class/power_supply/BAT*") else []
+
+
+def quiet_governor():
+    """With these drivers "powersave" still follows the load. With others it means the lowest clock."""
+    out = []
+    for p in paths(CPU + "/cpufreq/policy*/scaling_driver"):
+        if read(p) in ("intel_pstate", "amd-pstate-epp"):
+            out.append((p.replace("scaling_driver", "scaling_governor"), "powersave"))
+    return out
+
+
+def usb_may_sleep():
+    """Not mice, keyboards (03) and sound (01): those lag or click when they wake up."""
+    out = []
+    for p in paths("/sys/bus/usb/devices/*/power/control"):
+        kinds = {read(c) for c in paths(os.path.dirname(p)[:-len("/power")] + "/*/bInterfaceClass")}
+        if not kinds & {"01", "03"}:
+            out.append((p, "auto"))
+    return out
+
+
+def pci_may_sleep():
+    """Without the drivers that TLP also leaves out, because they have trouble waking up."""
+    return [(p, "auto") for p in paths("/sys/bus/pci/devices/*/power/control")
+            if os.path.basename(os.path.realpath(ROOT + p.replace("/power/control", "/driver")))
+            not in ("mei_me", "nouveau", "radeon", "xhci_hcd")]
+
+
+def charge_limit():
+    out = []
+    for p in paths("/sys/class/power_supply/BAT*/charge_control_end_threshold"):
+        start = p.replace("_end_", "_start_")
+        # shortcut: the firmware refuses an end below the start, so a battery with a high start is
+        # left alone. Set the start too when someone reports one.
+        if not os.path.exists(ROOT + start) or int(read(start)) < 80:
+            out.append((p, "80"))
+    return out
 
 
 def deep_idle():
@@ -461,10 +507,12 @@ def mglru():
         return []
 
 
-def wifi():
-    if not ROOT and not has_tool("iw"):
-        return []
-    return [("wifi:" + p.split("/")[4], "off") for p in paths("/sys/class/net/*/wireless")]
+def wifi(power_save):
+    def find():
+        if not ROOT and not has_tool("iw"):
+            return []
+        return [("wifi:" + p.split("/")[4], power_save) for p in paths("/sys/class/net/*/wireless")]
+    return find
 
 
 def scx():
@@ -745,7 +793,7 @@ TWEAKS = [
     Tweak("cpu-performance", "CPU", "Performance governor",
           "CPU governor, energy preference and firmware profile all set to performance.", 2,
           # Order matters: intel_pstate rejects some energy values until the governor is set.
-          join(platform_profile,
+          join(platform_profile("performance"),
                offered(CPU + "/cpufreq/policy*/scaling_governor",
                        "governor", "available_governors"),
                offered(CPU + "/cpufreq/policy*/energy_performance_preference",
@@ -918,7 +966,7 @@ TWEAKS = [
           "Programs spin for up to 50 µs waiting for data instead of sleeping. Uses CPU "
           "time.", 3, sysctl(net__core__busy_poll=50, net__core__busy_read=50)),
     Tweak("wifi-sleep", "Network", "No Wi-Fi sleep",
-          "Removes ping spikes caused by Wi-Fi power saving. Uses more battery.", 2, wifi),
+          "Removes ping spikes caused by Wi-Fi power saving. Uses more battery.", 2, wifi("off")),
 
     Tweak("crash-dumps", "Background", "No crash dumps",
           "Crashing programs no longer write their memory to disk. Bug reports get harder to "
@@ -963,6 +1011,44 @@ TWEAKS = [
                          ("org.gnome.desktop.privacy|report-technical-problems", "false")]),
           "user"),
 
+    Tweak("bat-cpu", "Battery", "Processor saves energy",
+          "Clocks rise later and fall sooner, and the firmware uses its low power profile. The PC feels "
+          "slower under load.", 2,
+          on_battery_pc(join(platform_profile("low-power", "quiet"), quiet_governor,
+                             offered(CPU + "/cpufreq/policy*/energy_performance_preference",
+                                     "preference", "available_preferences", "power")))),
+    Tweak("bat-turbo", "Battery", "No turbo boost",
+          "The processor never goes above its base clock. Cooler and quieter, but clearly slower in "
+          "games and big programs.", 3,
+          on_battery_pc(join(each(CPU + "/intel_pstate/no_turbo", "1"), each(CPU + "/cpufreq/boost", "0")))),
+    Tweak("bat-gpu", "Battery", "Graphics save energy",
+          "Intel: the graphics use their power-saving profile. AMD: the driver dims the backlight a little "
+          "and corrects the colours, so they can look different.", 2,
+          on_battery_pc(join(
+              menu("/sys/class/drm/card[0-9]/gt/gt*/slpc_power_profile", "power_saving"),
+              menu("/sys/class/drm/card[0-9]/device/tile*/gt*/freq0/power_profile", "power_saving"),
+              each("/sys/class/drm/card*-eDP-*/amdgpu/panel_power_savings", "2")))),
+    Tweak("bat-pci", "Battery", "Idle devices sleep",
+          "Card readers, network cards and other built-in devices switch off while nothing uses them.", 2,
+          on_battery_pc(pci_may_sleep)),
+    Tweak("bat-usb", "Battery", "Idle USB devices sleep",
+          "Not for mice, keyboards and sound devices, which would lag.", 2, on_battery_pc(usb_may_sleep)),
+    Tweak("bat-pcie", "Battery", "PCIe links sleep",
+          "Links to the SSD and other devices save power between uses. A few devices do not cope with it: "
+          "turn it off if the PC freezes or a device disappears.", 3,
+          on_battery_pc(menu("/sys/module/pcie_aspm/parameters/policy", "powersave"))),
+    Tweak("bat-wifi", "Battery", "Wi-Fi sleeps between packets",
+          "Can add short delays in online games and calls.", 2, on_battery_pc(wifi("on"))),
+    Tweak("bat-audio", "Battery", "Sound chip sleeps",
+          "It switches off after a second of silence. Some laptops make a soft click.", 1,
+          on_battery_pc(each("/sys/module/snd_hda_intel/parameters/power_save", "1"))),
+    Tweak("bat-disk", "Battery", "Write to disk less often",
+          "Collects changes for 15 seconds instead of 5. If the power fails, those last seconds are "
+          "lost.", 2, on_battery_pc(at_least(SYSCTL + "vm/dirty_writeback_centisecs", 1500))),
+    Tweak("bat-charge", "Battery", "Stop charging at 80%",
+          "The battery wears out more slowly over the years, but each charge lasts less long. Good for "
+          "a laptop that is mostly plugged in.", 2, on_battery_pc(charge_limit)),
+
     Tweak("srv-memlock", "Server", "AI: models may stay in memory",
           "Lets programs lock any amount of memory, so options such as --mlock in llama.cpp work "
           "and a model is never swapped out. A program that locks too much can freeze the PC. "
@@ -994,7 +1080,15 @@ TWEAKS = [
           own_files((("systemctl",), "/etc/systemd/sleep.conf.d/90-horn.conf"))),
 ]
 BY_ID = {t.id: t for t in TWEAKS}
-PROFILES = {"safe": 1, "gaming": 2, "extreme": 3, "server": None}  # highest level, or a list
+PROFILES = {"safe": 1, "gaming": 2, "extreme": 3, "server": None, "battery": None}  # highest level, or a list
+# Longest time on one charge. Left out: what makes the PC much slower, may upset devices, or lowers the charge.
+BATTERY = {"bat-cpu", "bat-gpu", "bat-pci", "bat-usb", "bat-wifi", "bat-audio", "bat-disk", "amd-pstate",
+           "watchdog", "zswap", "ksm"}
+# Battery tweaks and the speed tweaks that want the opposite. Only one side can be on.
+RIVALS = {"bat-cpu": {"cpu-performance", "cpu-pin-clock"}, "bat-turbo": {"cpu-boost"},
+          "bat-gpu": {"intel-gpu", "amd-panel", "gpu-clock"}, "bat-pci": {"pci-sleep", "gpu-sleep"},
+          "bat-usb": {"usb-sleep"}, "bat-pcie": {"pcie"}, "bat-wifi": {"wifi-sleep"},
+          "bat-audio": {"audio-sleep"}}
 # Steady speed around the clock: nothing that runs hot, risks a crash or only helps games.
 SERVER = {"amd-pstate", "cpu-performance", "cpu-boost", "split-lock", "best-cores", "io-boost",
           "hugepages", "swap", "mem-stalls", "writeback", "zswap", "max-maps", "io-scheduler",
@@ -1003,10 +1097,14 @@ SERVER = {"amd-pstate", "cpu-performance", "cpu-boost", "split-lock", "best-core
           "srv-awake"}
 
 
+def rivals(ids):
+    return {r for b, speed in RIVALS.items() for r in (speed if b in ids else {b} if speed & set(ids) else ())}
+
+
 def belongs(tweak, name):
-    if name == "server":
-        return tweak.id in SERVER
-    return tweak.group != "Server" and tweak.level <= PROFILES[name]
+    if name in ("server", "battery"):
+        return tweak.id in (SERVER if name == "server" else BATTERY)
+    return tweak.group not in ("Server", "Battery") and tweak.level <= PROFILES[name]
 
 
 def in_profile(tweak, name):
@@ -1139,7 +1237,8 @@ def load(scope="system"):
         return {"scope": scope, "boot": boot_id(), "wanted": [], "saved": {}}
     if state["boot"] != boot_id():
         # The kernel forgot its settings at reboot. Files, services and desktop settings stay.
-        kept = {i: {p: v for p, v in old.items() if not p.startswith(FORGOTTEN_AT_REBOOT)}
+        kept = {i: {p: v for p, v in old.items()
+                    if CHARGE in p or not p.startswith(FORGOTTEN_AT_REBOOT)}
                 for i, old in state["saved"].items()}
         state["saved"] = {i: old for i, old in kept.items() if old}
         state["boot"] = boot_id()
@@ -1209,8 +1308,10 @@ def change(on=(), off=(), scope="system"):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load(scope)
         on = [t.id for t in TWEAKS if t.id in on and t.scope == scope]
+        on = [i for i in on if i not in rivals([i for i in on if i in RIVALS])]  # battery wins
         if off is None:
             off = {*state["saved"], *state["wanted"]} - set(on)
+        off = {*off, *rivals(on)}
         problems = {i: revert(state, i) for i in list(state["saved"]) if i in off}
         wanted = {*state["wanted"], *on} - set(off)
         state["wanted"] = [t.id for t in TWEAKS if t.id in wanted]
@@ -1523,7 +1624,7 @@ def compare(cycles=7):
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = load()
         ids = [t.id for t in TWEAKS if state["saved"].get(t.id)
-               and all(p.startswith(("/proc/", "/sys/")) for p in state["saved"][t.id])]
+               and all(p.startswith(("/proc/", "/sys/")) and CHARGE not in p for p in state["saved"][t.id])]
         if not ids:
             raise ValueError("Turn on some tweaks first.")
         out = {"date": time.strftime("%Y-%m-%d %H:%M"), "tweaks": len(ids),
@@ -1600,7 +1701,7 @@ def main():
     sub.add_parser("list", help="show every tweak and its state")
     p = sub.add_parser("plan", help="show what a tweak or profile would write; changes nothing")
     p.add_argument("names", nargs="+")
-    p = sub.add_parser("on", help="turn on tweaks or a profile (safe, gaming, extreme, server)")
+    p = sub.add_parser("on", help="turn on tweaks or a profile (safe, gaming, extreme, server, battery)")
     p.add_argument("names", nargs="+")
     p = sub.add_parser("off", help="revert the named tweaks")
     p.add_argument("names", nargs="+")
@@ -1714,7 +1815,10 @@ def main():
         if len(other) == len(ids):
             sys.exit(1)
     if args.cmd == "on":
+        before = set(load(scope)["wanted"])
         problems = change(ids, scope=scope)
+        if gone := before - set(load(scope)["wanted"]):
+            print("Turned off, because they do the opposite: " + " ".join(sorted(gone)))
     elif args.cmd == "off":
         problems = change(off=ids, scope=scope)
     elif args.cmd == "boot":

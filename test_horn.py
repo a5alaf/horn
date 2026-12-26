@@ -696,13 +696,58 @@ class HornTest(unittest.TestCase):
         self.assertEqual(horn.change([], None), {})
         self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
 
-    def test_no_two_tweaks_write_the_same_knob(self):
+    def test_only_rivals_write_the_same_knob(self):
         seen = {}
         with mock.patch.object(horn, "ROOT", ""):  # read-only look at the real machine
             for t in horn.TWEAKS:
                 for path, _ in horn.targets(t):
-                    self.assertNotIn(path, seen, f"{t.id} and {seen.get(path)}")
-                    seen[path] = t.id
+                    self.assertLessEqual(seen.get(path, set()), horn.rivals([t.id]), f"{t.id}: {path}")
+                    seen.setdefault(path, set()).add(t.id)
+
+    def laptop(self, end="100"):
+        self.put("/sys/class/power_supply/BAT0/charge_control_end_threshold", end)
+        self.put("/sys/class/power_supply/BAT0/charge_control_start_threshold", "0")
+        self.put(CPU0 + "scaling_driver", "intel_pstate")
+        self.put(CPU0 + "energy_performance_available_preferences", "performance balance_power power")
+        for name, kind in (("1-1", "03"), ("1-2", "0e")):
+            self.put(f"/sys/bus/usb/devices/{name}/power/control", "on")
+            self.put(f"/sys/bus/usb/devices/{name}/{name}:1.0/bInterfaceClass", kind)
+
+    def test_battery_and_speed_tweaks_replace_each_other(self):
+        self.laptop()
+        self.assertEqual(horn.change(["cpu-performance", "swap"]), {})
+        self.assertEqual(horn.change(["bat-cpu"]), {})
+        self.assertEqual(horn.load()["wanted"], ["swap", "bat-cpu"])
+        self.assertEqual(self.get(CPU0 + "energy_performance_preference"), "power")
+        self.assertEqual(self.get(CPU0 + "scaling_governor"), "powersave")
+        self.assertEqual(horn.change(["cpu-performance", "bat-cpu"], None), {})  # both at once
+        self.assertEqual(horn.load()["wanted"], ["bat-cpu"])
+        self.assertEqual(horn.change(["cpu-performance"]), {})
+        self.assertEqual(horn.load()["wanted"], ["cpu-performance"])
+        self.assertEqual(horn.change([], None), {})
+        self.assertEqual(self.get(CPU0 + "energy_performance_preference"), "balance_power")
+
+    def test_battery_profile(self):
+        ids = [t.id for t in horn.TWEAKS if horn.in_profile(t, "battery")]
+        self.assertEqual(horn.BATTERY, set(ids))
+        self.assertFalse(horn.rivals(ids) & set(ids))
+        for t in horn.TWEAKS:
+            if t.group == "Battery":
+                self.assertFalse(any(horn.in_profile(t, p) for p in ("safe", "gaming", "extreme", "server")))
+                self.assertEqual(horn.targets(t), [])  # this PC has no battery
+
+    def test_mouse_never_sleeps(self):
+        self.laptop()
+        self.assertEqual(horn.targets(horn.BY_ID["bat-usb"]), [("/sys/bus/usb/devices/1-2/power/control", "auto")])
+
+    def test_charge_limit_goes_back_after_a_restart(self):
+        self.laptop()
+        end = "/sys/class/power_supply/BAT0/charge_control_end_threshold"
+        self.assertEqual(horn.change(["bat-charge"]), {})
+        self.put("/proc/sys/kernel/random/boot_id", "boot-2")  # the battery still says 80
+        self.assertEqual(horn.change(["bat-charge"]), {})
+        self.assertEqual(horn.change([], None), {})
+        self.assertEqual(self.get(end), "100")
 
 
 if __name__ == "__main__":
