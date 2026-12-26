@@ -5,7 +5,7 @@ Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
 <a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="20" alt="Green bug"> <b>Report Bugs</b></a>: found a bug? Tell us here.
 
-![Horn's Background page](docs/screenshot.png)
+![Horn's Server page](docs/screenshot.png)
 
 ## Install
 
