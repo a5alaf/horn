@@ -187,8 +187,10 @@ from using it. It is provided as is, without warranty; see the [license](LICENSE
 
 ## Suggestions
 
-Have an idea for Horn? [Raise an issue](https://github.com/a5alaf/horn/issues/new) or email
-[ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
+Have an idea for Horn? Please [raise an issue](https://github.com/a5alaf/horn/issues/new). For suggestions and bugs, an
+issue is better than an email: everyone can see it, add to it and follow the progress.
+
+If you cannot use GitHub, email [ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
 
 ## Donate
 
