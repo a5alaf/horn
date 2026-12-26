@@ -2,23 +2,19 @@ pkgname=horn
 pkgver=@VERSION@
 pkgrel=1
 pkgdesc="Free, reversible Linux performance tuner"
-arch=(any)
+arch=(x86_64)
 url="https://github.com/a5alaf/horn"
 license=(MIT)
-depends=(python python-gobject gtk4 polkit)
+depends=(polkit)
+options=(!strip !debug)  # already done
 optdepends=('scx-scheds: LAVD gaming scheduler'
             'iw: Wi-Fi power saving tweak'
             'ethtool: wired network tweaks')
 install=horn.install
-source=("horn-$pkgver.tar.gz")
+source=("horn-$pkgver-x86_64.tar.gz")
 sha256sums=('@SHA256@')
 
-check() {
-  cd "horn-$pkgver"
-  PYTHONDONTWRITEBYTECODE=1 python -m unittest
-}
-
 package() {
-  cd "horn-$pkgver"
+  cd "horn-$pkgver-x86_64"
   DESTDIR="$pkgdir" PREFIX=/usr ./install.sh
 }

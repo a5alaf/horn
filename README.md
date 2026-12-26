@@ -1,3 +1,5 @@
+<p align="center"><img src="logo.png" width="140" alt="Horn logo: an H made of two horns with a lightning bolt"></p>
+
 # Horn
 
 A free performance tuner for Linux: kernel, CPU, memory, storage, GPU, network and input.
@@ -5,7 +7,7 @@ Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
 <a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="20" alt="Green bug"> <b>Report Bugs</b></a>: found a bug? Tell us here.
 
-![Horn's Server page](docs/screenshot.png)
+![Horn's Install apps page](docs/screenshot.png)
 
 ## Install
 
@@ -13,16 +15,25 @@ Download a package from [Releases](https://github.com/a5alaf/horn/releases).
 
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.4-1-any.pkg.tar.zst` |
-| Debian 13+, Ubuntu 24.04+ | `sudo apt install ./horn_1.0.4_all.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.4-1.noarch.rpm` |
-| openSUSE (untested) | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.4-1.noarch.rpm` |
-| Any, no install | `chmod +x Horn-1.0.4-x86_64.AppImage`, then run it |
-| Any, from source | unpack `horn-1.0.4.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.5-1-x86_64.pkg.tar.zst` |
+| Debian, Ubuntu, Mint | `sudo apt install ./horn_1.0.5_amd64.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.5-1.x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.5-1.x86_64.rpm` |
+| Any, no install | `chmod +x Horn-1.0.5-x86_64.AppImage`, then run it |
+| Any, with install | unpack `horn-1.0.5-x86_64.tar.gz`, then `./install.sh` |
+| Any, from source | unpack `horn-1.0.5.tar.gz`, then `./install.sh` |
 
-Horn needs Python 3.9+, GTK 4.12+, PyGObject and polkit. Packages install them for you.
-The AppImage is small because it uses the Python and GTK already on your system, so they must be there.
-It also cannot use "Keep after reboot"; install a package for that.
+Horn is compiled to native code and brings its own Python, GTK, fonts and C library. Nothing has to be installed first,
+and old systems work too. These things still come from your system:
+
+- **polkit** shows the password prompt for Apply. The packages install it if it is missing. Without it, use
+  `sudo horn on safe` in a terminal.
+- **systemd** is needed for "Keep after reboot" and for tweaks that switch services. The AppImage cannot use "Keep after
+  reboot"; install a package for that.
+- **FUSE** lets the AppImage start. Without it, add `--appimage-extract-and-run`.
+
+The compiled version is for 64-bit Intel and AMD PCs. On ARM, use the source version, which needs Python 3.9+, GTK 4.12+
+and PyGObject.
 
 Optional tools: `scxctl` (LAVD scheduler), `iw` (Wi-Fi), `ethtool` (wired network), `nvidia-smi` (NVIDIA).
 
@@ -46,6 +57,7 @@ sudo horn off usb-poll       revert one tweak
 sudo horn reset; horn reset  revert everything
 sudo horn persist on         apply again at every boot
 horn measure                 measure wake-up latency
+sudo horn compare            measure the speed with your tweaks off and on
 ```
 
 Horn saves each original value before it changes anything: `/var/lib/horn/state.json` for the system,
@@ -55,7 +67,15 @@ themselves at the next boot. Services, policy files, desktop settings and the de
 ### Games
 
 The Games page starts games with CPU and disk priority, exact timers and a large shader cache.
-For Steam, put this in a game's launch options:
+It finds the installed games of Steam, Heroic (Epic, GOG, Amazon), Lutris, Bottles and Prism Launcher. **Use Horn**
+changes the run command of a game in its launcher, so you start the game there as always. **Remove** puts the old command
+back. Close the launcher first, or it overwrites the change. Horn keeps a copy of each launcher file it changes, ending in
+`.horn-backup`.
+
+- A launcher from Flatpak or Snap runs in a sandbox and cannot start Horn. There, Horn only sets its graphics settings.
+- Uninstalling the package takes Horn out of your games again, if the launchers are closed. With the tar.gz or the
+  AppImage, run `horn reset` without sudo first (the AppImage file with `reset`), or the games do not start.
+- "Non-Steam games" added to Steam by hand are not listed. For these, and for other launchers, use this command:
 
 ```
 horn run -- %command%
@@ -63,6 +83,15 @@ horn run -- %command%
 
 Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only), `--any-card` and `--pause NAME`, which freezes one of
 your programs until the game ends.
+
+### Install apps
+
+Tick apps such as VLC, OBS Studio, Steam, ArtCraft, paru or yay, or type any package name. A terminal opens, shows each
+command and asks before it installs anything.
+
+Horn uses your distribution's own package manager (pacman, apt, dnf or zypper), then the AUR through paru or yay on Arch,
+then Flathub. It never mixes in another distribution's package manager, because that can break a system. AUR packages
+are made by the community: read what paru or yay shows you before you agree. Horn makes none of these apps.
 
 ### Servers: AI models and game hosting
 
@@ -126,9 +155,15 @@ use `DRI_PRIME=0 horn run -- COMMAND`.
 
 ### Before and after
 
-This page lists every setting Horn changed, with the old and new value. It also compares speed: press Measure before
-with tweaks off, apply your tweaks, then press Measure after. It measures how late a waiting program wakes up, not FPS,
-and it says "Too close to call" unless every round of one side beats every round of the other.
+This page lists every setting Horn changed, with the old and new value. **Compare now** also measures the speed: it
+switches your tweaks off and on 7 times and shows the difference in percent for
+
+- how fast a waiting program wakes up, with a quiet and with a busy processor,
+- a short job right after a pause, and
+- getting memory.
+
+It uses the best run of each side. Differences under 10% can be chance. Services, files and
+desktop settings stay on during the test. It does not measure FPS or the network. In a terminal: `sudo horn compare`.
 
 ### Mouse debounce
 
@@ -201,9 +236,13 @@ Horn is free and stays free. If you want to support it, Binance or Visa gift car
 
 ```
 python3 -m unittest      tests on a fake system tree, no root needed
-packaging/build.sh       all packages, into dist/
+packaging/build.sh       all packages, into dist/ (needs Docker)
 ```
+
+The build runs in a container, where [Nuitka](https://nuitka.net) turns Horn into C code and GCC compiles it.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](LICENSE). The compiled version also contains GTK, Python and other libraries under their own licenses, which are in
+the `licenses` folder next to the program. They are the unmodified Ubuntu 26.04 packages, listed in `licenses/VERSIONS`,
+and you can replace any of them with your own build.

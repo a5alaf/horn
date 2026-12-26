@@ -4,14 +4,9 @@ Release:        1
 Summary:        Free, reversible Linux performance tuner
 License:        MIT
 URL:            https://github.com/a5alaf/horn
-Source0:        horn-%{version}.tar.gz
-BuildArch:      noarch
+Source0:        horn-%{version}-x86_64.tar.gz
+ExclusiveArch:  x86_64
 AutoReqProv:    no
-Requires:       python3 >= 3.9
-Requires:       python3-gobject
-Requires:       (gtk4 >= 4.12 or typelib-1_0-Gtk-4_0 >= 4.12)
-# The GUI loads cairo typelib data, which GTK itself does not pull in.
-Requires:       (gobject-introspection or girepository-1_0)
 Requires:       polkit
 Recommends:     iw
 Recommends:     ethtool
@@ -21,7 +16,7 @@ Horn changes kernel, CPU, memory, storage, network and input settings for
 speed and low latency, and can put every original value back.
 
 %prep
-%setup -q
+%setup -q -n horn-%{version}-x86_64
 
 %install
 DESTDIR=%{buildroot} PREFIX=/usr ./install.sh

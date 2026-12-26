@@ -3,20 +3,27 @@
 import argparse
 import ctypes
 import fcntl
+import functools
 import glob
 import json
+import mmap
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import time
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.4"
+VERSION = "1.0.5"
 BUGS_URL = "https://github.com/a5alaf/horn/issues/new"
+# The folder of the standalone version, which is compiled and brings its own libraries.
+BUNDLE = os.path.dirname(os.path.realpath(__file__)) if "__compiled__" in globals() else None
+ENV = None  # for programs Horn starts; the window sets variables that only its own libraries need
 ROOT = ""  # tests point this at a fake system tree
 STATE = {  # desktop tweaks belong to one user and never need root
     "system": "/var/lib/horn/state.json",
@@ -72,7 +79,7 @@ def tool(*cmd):
     if ROOT:
         raise OSError("external tools are disabled in tests")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20)
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=20, env=ENV)
     except (FileNotFoundError, subprocess.TimeoutExpired) as e:
         raise OSError(str(e)) from None
     if r.returncode:
@@ -139,7 +146,8 @@ def read_unit(name):
     # is-enabled exits non-zero for "disabled", so tool() does not fit here.
     if ROOT:
         raise OSError("external tools are disabled in tests")
-    r = subprocess.run(["systemctl", "is-enabled", name], capture_output=True, text=True)
+    r = subprocess.run(["systemctl", "is-enabled", name], capture_output=True, text=True,
+                       env=ENV)
     state = r.stdout.strip()
     if state not in ("enabled", "disabled"):
         raise OSError(f"{name} is {state or 'missing'}")
@@ -484,7 +492,7 @@ def units(value, *names):
         if ROOT or not has_tool("systemctl"):
             return []
         r = subprocess.run(["systemctl", "list-unit-files", "--no-legend", *names],
-                           capture_output=True, text=True)
+                           capture_output=True, text=True, env=ENV)
         rows = [line.split() for line in r.stdout.splitlines()]
         return [("unit:" + row[0], value) for row in rows
                 if len(row) > 1 and row[1] in ("enabled", "disabled")]
@@ -650,26 +658,27 @@ def amd_power_cap():
     return out
 
 
-def nvidia_query(key):
-    """[(card number, value)]. Laptops answer [N/A] where the firmware owns a setting."""
+@functools.cache
+def nvidia_cards():
+    """[(card number, top clock, top power limit)]. These never change, so ask only once: every
+    question starts a slow program. Laptops answer [N/A] where the firmware owns a setting."""
     if not has_tool("nvidia-smi"):
         return []
-    rows = tool("nvidia-smi", f"--query-gpu=index,{key}", "--format=csv,noheader,nounits")
+    rows = tool("nvidia-smi", "--query-gpu=index,clocks.max.graphics,power.max_limit",
+                "--format=csv,noheader,nounits")
     return [[c.strip() for c in row.split(",")] for row in rows.splitlines()]
 
 
 def nvidia_clock():
-    return [(f"nvidia:{gpu}:clock", mhz) for gpu, mhz in nvidia_query("clocks.max.graphics")
-            if mhz.isdigit()]
+    return [(f"nvidia:{gpu}:clock", mhz) for gpu, mhz, _ in nvidia_cards() if mhz.isdigit()]
 
 
 def nvidia_persistence():
-    return [(f"nvidia:{gpu}:persistence_mode", "Enabled")
-            for gpu, _ in nvidia_query("persistence_mode")]
+    return [(f"nvidia:{gpu}:persistence_mode", "Enabled") for gpu, *_ in nvidia_cards()]
 
 
 def nvidia_power():
-    return [(f"nvidia:{gpu}:power.limit", limit) for gpu, limit in nvidia_query("power.max_limit")
+    return [(f"nvidia:{gpu}:power.limit", limit) for gpu, _, limit in nvidia_cards()
             if re.fullmatch(r"[\d.]+", limit)]
 
 
@@ -885,7 +894,7 @@ TWEAKS = [
           each("/sys/module/snd_hda_intel/parameters/power_save", "0")),
 
     Tweak("bbr", "Network", "BBR congestion control",
-          "Better speed on lossy or busy links. The fq queue applies to interfaces brought up "
+          "Better speed on lossy or busy links, but less between programs on this PC. The fq queue applies to interfaces brought up "
           "afterwards.", 1,
           sysctl(net__core__default_qdisc="fq", net__ipv4__tcp_congestion_control="bbr")),
     Tweak("tcp", "Network", "Faster TCP",
@@ -1219,8 +1228,13 @@ def can_persist():
 
 def self_command():
     """How to start Horn again. Root cannot see inside a user's mounted AppImage, so use the file."""
-    if os.environ.get("APPIMAGE"):
+    here = os.path.dirname(os.path.realpath(__file__))
+    mount = os.environ.get("APPDIR")
+    # A program started from another AppImage inherits that one's variables.
+    if os.environ.get("APPIMAGE") and mount and Path(here).is_relative_to(os.path.realpath(mount)):
         return [os.environ["APPIMAGE"]]
+    if BUNDLE:
+        return [BUNDLE + "/horn"]
     return [sys.executable, os.path.realpath(__file__)]
 
 
@@ -1299,17 +1313,19 @@ def card_env(user_env, any_card=False):
     return env
 
 
+def game_env(user_env, no_vsync=False, any_card=False):
+    env = {"MESA_SHADER_CACHE_MAX_SIZE": "12G", "mesa_glthread": "true",
+           **card_env(user_env, any_card)}
+    if no_vsync:
+        env.update(vblank_mode="0", __GL_SYNC_TO_VBLANK="0", MESA_VK_WSI_PRESENT_MODE="immediate")
+    return env
+
+
 def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
     """Run cmd with priority over other programs. Needs no root and ends with the game."""
-    game_env = {
-        "MESA_SHADER_CACHE_MAX_SIZE": "12G",
-        "mesa_glthread": "true",
-        **card_env(os.environ, any_card),
-    }
-    if no_vsync:
-        game_env.update(vblank_mode="0", __GL_SYNC_TO_VBLANK="0",
-                        MESA_VK_WSI_PRESENT_MODE="immediate")
-    env = {**game_env, **os.environ}  # what the user set wins
+    env = {**game_env(os.environ, no_vsync, any_card), **os.environ}  # what the user set wins
+    if "HORN_PRELOAD" in env:  # packaging/launcher.sh kept it away from Horn itself
+        env["LD_PRELOAD"] = env.pop("HORN_PRELOAD")
     for name in ("APPIMAGE", "APPDIR", "ARGV0", "OWD"):
         env.pop(name, None)  # these describe Horn, not the game
     # Children inherit both. The default timer slack lets sleeps run 50 µs late.
@@ -1372,28 +1388,6 @@ def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
                 pass
 
 
-def steam_games():
-    home = os.path.expanduser("~")
-    roots = [home + "/.local/share/Steam", home + "/.steam/steam",
-             home + "/.var/app/com.valvesoftware.Steam/.local/share/Steam"]
-    names = set()
-    for root in roots:
-        try:
-            text = Path(root + "/steamapps/libraryfolders.vdf").read_text(errors="replace")
-        except OSError:
-            continue
-        for library in {root, *re.findall(r'"path"\s+"([^"]+)"', text)}:
-            for manifest in glob.glob(glob.escape(library) + "/steamapps/appmanifest_*.acf"):
-                try:
-                    text = Path(manifest).read_text(errors="replace")
-                except OSError:
-                    continue
-                m = re.search(r'"name"\s+"([^"]+)"', text)
-                if m and not re.match(r"Proton|Steam Linux Runtime|Steamworks", m[1]):
-                    names.add(m[1])
-    return sorted(names, key=str.lower)
-
-
 # Parts of the desktop itself. Switching these off breaks a session.
 ESSENTIAL = re.compile(r"org\.kde\.(plasma|polkit)|polkit|gnome-|org\.gnome|at-spi|pam_|"
                        r"powerdevil|kaccess|xdg-|snap-userd|gmenudbus|xembedsni|nm-applet")
@@ -1440,13 +1434,15 @@ def set_startup(name, enabled):
         return
     text = re.sub(OFF_LINE + r".*\n?", "", text)
     if not enabled:
-        text = text.replace("[Desktop Entry]\n", "[Desktop Entry]\nHidden=true\n", 1)
+        text = re.sub(r"(?m)^\[Desktop Entry\][ \t\r]*$", "[Desktop Entry]\nHidden=true", text, count=1)
     replace_file(file, text)
 
 
 def persistent():
+    if not has_tool("systemctl"):
+        return False
     return subprocess.run(["systemctl", "is-enabled", "--quiet", UNIT],
-                          capture_output=True).returncode == 0
+                          capture_output=True, env=ENV).returncode == 0
 
 
 def measure(samples=2000):
@@ -1460,41 +1456,122 @@ def measure(samples=2000):
     return late[samples // 2], late[samples * 99 // 100], late[-1]
 
 
+SPEEDS = {"wake": ("A waiting program wakes up", "µs"),
+          "busy": ("The same while every core is busy", "µs"),
+          "burst": ("A short job right after a pause", "ms"),
+          "memory": ("A program gets 128 MB of memory", "ms")}
+
+
+WORK = bytes(range(256)) * 4096
+
+
+def measure_burst(samples=40):
+    """A processor that was resting needs time to reach its full speed. In ms."""
+    took = []
+    for _ in range(samples):
+        time.sleep(0.015)
+        start = time.perf_counter_ns()
+        for _ in range(8):
+            zlib.crc32(WORK)  # the compiler would remove a calculation with no result
+        took.append((time.perf_counter_ns() - start) / 1e6)
+    return statistics.median(took)
+
+
+def measure_memory(samples=5, size=128 << 20):
+    took = []
+    for _ in range(samples):
+        area = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        view = ctypes.c_char.from_buffer(area)
+        start = time.perf_counter_ns()
+        ctypes.memset(ctypes.addressof(view), 1, size)
+        took.append((time.perf_counter_ns() - start) / 1e6)
+        del view
+        area.close()
+    return statistics.median(took)
+
+
+def measure_busy():
+    parent, workers = os.getpid(), []
+    try:
+        for _ in range(os.cpu_count()):
+            pid = os.fork()
+            if not pid:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                while os.getppid() == parent:  # never outlive Horn
+                    zlib.crc32(WORK)
+                os._exit(0)
+            workers.append(pid)
+        time.sleep(0.2)
+        return measure(700)[0]
+    finally:
+        for pid in workers:
+            os.kill(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+
+
+def measure_all():
+    """One value for each of SPEEDS. Lower is better."""
+    return {"wake": measure(700)[0], "busy": measure_busy(), "burst": measure_burst(),
+            "memory": measure_memory()}
+
+
+def compare(cycles=7):
+    """Switch the tweaks that are on off and on again, and measure both sides several times. Taking
+    turns keeps heat and background work from looking like a difference. Services and files stay as
+    they are, and the user's choice is never touched, so even a crash here loses nothing."""
+    with open(Path(ROOT + STATE["system"]).parent / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = load()
+        ids = [t.id for t in TWEAKS if state["saved"].get(t.id)
+               and all(p.startswith(("/proc/", "/sys/")) for p in state["saved"][t.id])]
+        if not ids:
+            raise ValueError("Turn on some tweaks first.")
+        out = {"date": time.strftime("%Y-%m-%d %H:%M"), "tweaks": len(ids),
+               "off": {k: [] for k in SPEEDS}, "on": {k: [] for k in SPEEDS}}
+        try:
+            measure_all()  # warm up
+            for n in range(cycles):
+                for side in ("off", "on") if n % 2 else ("on", "off"):
+                    for i in ids:
+                        apply(state, BY_ID[i]) if side == "on" else revert(state, i)
+                    time.sleep(0.3)
+                    for key, value in measure_all().items():
+                        out[side][key].append(value)
+        finally:
+            problems = {i: apply(state, BY_ID[i]) for i in ids}
+        out["problems"] = [f"{i}: {e[0]}" for i, e in problems.items() if e]
+        return out
+
+
+NOISE = 10  # %. With nothing changed, the test showed up to 8 % on a laptop in use.
+
+
+def difference(off, on):
+    """How much less time the tweaks need, in %. The best run of each side, because background work
+    only ever adds time."""
+    return 100 * (1 - min(on) / min(off))
+
+
+def difference_text(percent):
+    number = f"{abs(percent):.{0 if abs(percent) >= 10 else 1}f}"
+    return "same" if number == "0.0" else f"{number}% {'faster' if percent > 0 else 'slower'}"
+
+
 def measurements_file():
-    return Path(ROOT + STATE["user"]).with_name("measurements.json")
+    return Path(ROOT + STATE["user"]).with_name("comparison.json")
 
 
-def load_measurements():
-    """{"before": ..., "after": ...}; each has the date, tweak count and values per round."""
+def load_comparison():
     try:
         return json.loads(measurements_file().read_text())
     except (FileNotFoundError, ValueError):
-        return {}
+        return None
 
 
-def save_measurement(which, tweaks_on, rounds=5):
-    """Several short rounds, because one alone says nothing about the noise."""
-    results = [measure(1000) for _ in range(rounds)]
-    data = load_measurements()
-    data[which] = {"date": time.strftime("%Y-%m-%d %H:%M"), "tweaks": tweaks_on,
-                   "median": [r[0] for r in results], "p99": [r[1] for r in results]}
+def save_comparison(data):
     file = measurements_file()
     file.parent.mkdir(parents=True, exist_ok=True)
     replace_file(file, json.dumps(data, indent=1))
-    return data
-
-
-def middle(values):
-    return sorted(values)[len(values) // 2]
-
-
-def verdict(before, after):
-    """Only call a winner when every round of one side beats every round of the other."""
-    if max(after) < min(before):
-        return f"{100 * (1 - middle(after) / middle(before)):.0f}% lower delay"
-    if min(after) > max(before):
-        return f"{100 * (middle(after) / middle(before) - 1):.0f}% higher delay"
-    return "Too close to call"
 
 
 def value_changes(saved):
@@ -1541,7 +1618,11 @@ def main():
                    help="freeze this program of yours until the game ends (repeatable)")
     p.add_argument("game", nargs=argparse.REMAINDER, metavar="-- COMMAND")
     sub.add_parser("measure", help="measure wake-up latency")
+    p = sub.add_parser("compare", help="measure the speed with your tweaks off and on")
+    p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     sub.add_parser("boot", help=argparse.SUPPRESS)
+    if BUNDLE:  # or task managers would show the name of the bundled loader
+        Path("/proc/self/comm").write_text("horn")
     argv, game = sys.argv[1:], []
     if argv[:1] == ["run"] and "--" in argv:
         # Everything after the first "--" is the game's, including any "--" of its own.
@@ -1597,13 +1678,34 @@ def main():
     os.umask(0o022)  # the window runs as a normal user and must be able to read the state
     root = os.geteuid() == 0
     scope = "system" if root else "user"
-    if not root and args.cmd in ("persist", "boot"):
+    if not root and args.cmd in ("persist", "boot", "compare"):
         sys.exit("This command changes the system. Run it with sudo.")
     if args.cmd == "persist":
         if not can_persist():
             sys.exit("Install Horn first: the boot service is missing.")
+        if not has_tool("systemctl"):
+            sys.exit("This needs systemd.")
         verb = "enable" if args.state == "on" else "disable"
         sys.exit(subprocess.run(["systemctl", verb, UNIT]).returncode)
+
+    if args.cmd == "compare":
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so the tweaks go back on
+        try:
+            data = compare()
+        except FileNotFoundError:  # nothing was ever turned on
+            sys.exit("Turn on some tweaks first.")
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        if args.json:
+            print(json.dumps(data))
+            return
+        for key, (title, unit) in SPEEDS.items():
+            off, on = data["off"][key], data["on"][key]
+            print("%-36s %8.2f -> %8.2f %s  %s" % (
+                title, min(off), min(on), unit, difference_text(difference(off, on))))
+        print(f"Differences under {NOISE}% can be chance.")
+        print(*data["problems"], sep="\n", end="")
+        return
 
     other = [i for i in ids if BY_ID[i].scope != scope]
     if other:
@@ -1619,6 +1721,9 @@ def main():
         problems = change(load()["wanted"])
     else:
         problems = change(ids, None, scope)  # "reset" keeps no ids
+        if args.cmd == "reset" and not root:
+            import horn_launchers
+            problems.update(horn_launchers.remove_all())
     for i, errors in problems.items():
         # One line per tweak: a per-core failure repeats 16 times or more.
         more = f" (+{len(errors) - 1} more)" if len(errors) > 1 else ""

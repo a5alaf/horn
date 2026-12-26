@@ -21,24 +21,32 @@ if [ "${1:-}" = --uninstall ]; then
     rm -rf "$ROOT/lib/horn" "$ROOT/share/licenses/horn" "$ROOT/share/doc/horn" /var/lib/horn
     rm -f "$ROOT/bin/horn" "$ROOT/share/applications/$ID.desktop" \
         "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg" "$UNITS/horn.service"
-    systemctl daemon-reload
+    systemctl daemon-reload || true  # no systemd: only the boot service is missing
     echo "Horn removed and system tweaks reverted."
     exit 0
 fi
 
-install -Dm755 horn.py "$ROOT/lib/horn/horn.py"
-install -Dm644 horn_gui.py "$ROOT/lib/horn/horn_gui.py"
-install -Dm644 bug.png "$ROOT/lib/horn/bug.png"
+rm -rf "$ROOT/lib/horn"  # files of an older version could get mixed in
+if [ -d app ]; then  # the standalone version
+    install -d "$ROOT/lib/horn"
+    cp -R app/. "$ROOT/lib/horn/"
+    START=horn
+else
+    install -Dm755 horn.py "$ROOT/lib/horn/horn.py"
+    install -Dm644 horn_gui.py "$ROOT/lib/horn/horn_gui.py"
+    install -Dm644 -t "$ROOT/lib/horn" horn_apps.py horn_launchers.py bug.png logo.png
+    START=horn.py
+fi
 install -Dm644 LICENSE "$ROOT/share/licenses/horn/LICENSE"
 install -Dm644 README.md "$ROOT/share/doc/horn/README.md"
 install -Dm644 packaging/$ID.desktop "$ROOT/share/applications/$ID.desktop"
 install -Dm644 packaging/$ID.svg "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg"
 install -d "$ROOT/bin" "$UNITS"
-ln -sf ../lib/horn/horn.py "$ROOT/bin/horn"
+ln -sf "../lib/horn/$START" "$ROOT/bin/horn"
 sed "s|@PREFIX@|$PREFIX|" packaging/horn.service > "$UNITS/horn.service"
 chmod 644 "$UNITS/horn.service"
 
 if [ -z "$DESTDIR" ]; then
-    systemctl daemon-reload
+    systemctl daemon-reload || true  # no systemd: only the boot service is missing
     echo "Installed. Nothing has been changed yet. Start it with: horn"
 fi

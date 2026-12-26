@@ -1,16 +1,30 @@
 """Horn's window. It never writes settings itself: Apply runs horn.py through pkexec."""
+import json
 import os
+import re
 import shlex
 import subprocess
-import threading
 from pathlib import Path
 
-import gi
+import horn
+import horn_apps
+import horn_launchers
+
+if horn.BUNDLE:
+    # Everything from the bundle and nothing from the system: its GTK plugins and graphics drivers
+    # may need another C library. This simple window draws fast enough without a graphics card.
+    horn.ENV = {k: v for k, v in os.environ.items() if k not in ("APPIMAGE", "APPDIR", "ARGV0", "OWD")}
+    os.environ.update(
+        GTK_EXE_PREFIX=horn.BUNDLE, GIO_MODULE_DIR=horn.BUNDLE + "/gio-modules",
+        GDK_PIXBUF_MODULE_FILE=horn.BUNDLE + "/loaders.cache",
+        GSETTINGS_SCHEMA_DIR=horn.BUNDLE + "/schemas",
+        FONTCONFIG_FILE=horn.BUNDLE + "/fonts.conf",
+        GDK_DISABLE="gl,vulkan", GSK_RENDERER="cairo")
+
+import gi  # noqa: E402
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
-
-import horn  # noqa: E402
 
 LEVELS = {1: "Safe", 2: "Trade-off", 3: "Extreme"}
 CSS = """
@@ -76,7 +90,7 @@ def button(text, action, *classes):
 
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
-        super().__init__(application=app, title="Horn", default_width=1000, default_height=720)
+        super().__init__(application=app, title="Horn", default_width=1000, default_height=820)
         self.switches, self.notes = {}, {}
         self.supported = {t.id for t in horn.TWEAKS if horn.targets(t)}
         self.pending_user = None
@@ -91,9 +105,9 @@ class Window(Gtk.ApplicationWindow):
         for group in dict.fromkeys(t.group for t in horn.TWEAKS):
             self.add_page(group, [self.tweak_card(t) for t in horn.TWEAKS if t.group == group])
         self.add_page("Games", self.games_page())
+        self.add_page("Install apps", self.apps_page())
         self.add_page("Startup apps", self.startup_page())
         self.add_page("Click test", self.click_page())
-        self.add_page("Latency test", self.latency_page())
         self.add_page("Boot flags", self.flag_page())
         self.add_page("Before and after", self.compare_page())
 
@@ -119,11 +133,20 @@ class Window(Gtk.ApplicationWindow):
         # The list scrolls on small screens, so Report Bugs always stays visible below it.
         nav = Gtk.ScrolledWindow(child=self.nav, hscrollbar_policy=Gtk.PolicyType.NEVER,
                                  vexpand=True)
-        side = box(True, 0, nav, self.bug_link())
+        side = box(True, 0, self.logo(), nav, self.bug_link())
         side.add_css_class("side")
         self.set_child(box(True, 0, box(False, 0, side, self.stack), foot))
         self.nav.select_row(self.nav.get_row_at_index(0))
         self.refresh()
+
+    def logo(self):
+        icon = Gtk.Image.new_from_file(str(Path(__file__).with_name("logo.png")))
+        icon.set_pixel_size(44)
+        out = box(False, 10, icon, box(True, 0, label("Horn", "name", wrap=False),
+                                       label(horn.VERSION, "hint", wrap=False)))
+        out.set_margin_top(12)
+        out.set_margin_start(14)
+        return out
 
     def bug_link(self):
         icon = Gtk.Image.new_from_file(str(Path(__file__).with_name("bug.png")))
@@ -131,7 +154,9 @@ class Window(Gtk.ApplicationWindow):
         link = Gtk.Button(child=box(False, 8, icon, label("Report Bugs", wrap=False)),
                           tooltip_text=horn.BUGS_URL)
         link.add_css_class("bugs")
-        link.connect("clicked", lambda *_: Gtk.UriLauncher(uri=horn.BUGS_URL).launch(self))
+        link.connect("clicked", lambda *_: subprocess.Popen(["xdg-open", horn.BUGS_URL], env=horn.ENV)
+                     if horn.has_tool("xdg-open")
+                     else Gtk.UriLauncher(uri=horn.BUGS_URL).launch(self))
         hint = label("Found a bug?\nReport it here on GitHub.", "hint", wrap=False, margin_start=12)
         out = box(True, 4, link, hint)
         for side in ("top", "bottom", "start", "end"):
@@ -181,15 +206,20 @@ class Window(Gtk.ApplicationWindow):
         saved = {i: old for scope in horn.STATE for i, old in horn.load(scope)["saved"].items()
                  if i in horn.BY_ID}
         self.active = set(saved)
+        # Chosen, but the kernel forgot them at the restart. They stay switched on here, so Apply
+        # brings them back and does not forget them.
+        self.lost = {i for scope in horn.STATE for i in horn.load(scope)["wanted"]
+                     if i in self.supported} - self.active
         self.drifted = {i for i in self.active if horn.drifted(horn.BY_ID[i])}
         for i, sw in self.switches.items():
             t = horn.BY_ID[i]
-            sw.set_active(i in self.active)
+            sw.set_active(i in self.active or i in self.lost)
             sw.set_sensitive(i in self.supported or i in self.active)
             self.notes[i].set_text(
                 "Not available on this machine" if i not in self.supported
                 else "On, but the system uses another value now. Press Apply to set it again."
                 if i in self.drifted
+                else "Went off at the restart. Press Apply to turn it on again." if i in self.lost
                 else "On" if i in self.active
                 else "Your system already uses this value" if horn.is_live(t) else "Off")
         self.show_changes(saved)
@@ -198,8 +228,13 @@ class Window(Gtk.ApplicationWindow):
     def count(self):
         if not hasattr(self, "active"):
             return
-        n = len((set(self.chosen()) ^ self.active) | self.drifted)
+        chosen = set(self.chosen())
+        n = len((chosen ^ self.active) | self.drifted | self.lost)
         self.go.set_sensitive(n > 0)
+        if self.lost and chosen == self.active | self.lost:
+            self.status.set_text(f"{len(self.lost)} tweak{'s' * (len(self.lost) != 1)} went off at the "
+                                 "restart. Press Apply to turn them on again.")
+            return
         self.status.set_text(f"{n} change{'s' * (n != 1)} not applied" if n
                              else f"{len(self.active)} tweaks on")
 
@@ -208,7 +243,7 @@ class Window(Gtk.ApplicationWindow):
         intact = self.active - self.drifted
         # A tweak that drifted differs from "chosen" either way, so it is applied or reverted.
         now = {s: {i for i in intact if horn.BY_ID[i].scope == s}
-               | {i + " drifted" for i in self.drifted if horn.BY_ID[i].scope == s}
+               | {i + " drifted" for i in self.drifted | self.lost if horn.BY_ID[i].scope == s}
                for s in horn.STATE}
         self.pending_user = scopes["user"] if scopes["user"] != now["user"] else None
         if scopes["system"] != now["system"]:
@@ -249,7 +284,7 @@ class Window(Gtk.ApplicationWindow):
 
     def root_done(self, proc, result, done):
         try:
-            _, _, err = proc.communicate_utf8_finish(result)
+            _, self.root_out, err = proc.communicate_utf8_finish(result)
             code = proc.get_exit_status() if proc.get_if_exited() else 1
         except GLib.Error as e:
             code, err = 1, e.message
@@ -260,8 +295,8 @@ class Window(Gtk.ApplicationWindow):
         with self.keep.handler_block(self.keep_handler):
             self.keep.set_active(horn.persistent())
 
-    def show_problem(self, text):
-        Gtk.AlertDialog(message="Some changes did not apply",
+    def show_problem(self, text, title="Some changes did not apply"):
+        Gtk.AlertDialog(message=title,
                         detail=text.strip()[:2000]).show(self)
 
     def finish(self, code, err):
@@ -306,20 +341,79 @@ class Window(Gtk.ApplicationWindow):
                        "large shader cache and no screen blanking. It ends with the game and "
                        "needs no password.", "soft"),
                  box(False, 18, self.prefer_amd, self.no_vsync, self.pin),
-                 self.card(box(True, 4, label("Steam", "name"),
-                               label("Paste this into a game's Properties, Launch options. It "
-                                     "follows the boxes above.", "soft")),
-                           button("Copy", lambda: self.get_clipboard().set(
-                               shlex.join(self.game_command()) + " %command%")))]
-        for name in horn.steam_games():
-            cards.append(self.card(label(name, "name"), label("Steam", "tag", "l1", wrap=False)))
+                 label("Games from Steam, Heroic, Lutris, Bottles and Prism Launcher", "name", margin_top=8),
+                 label("Use Horn changes the run command of the game in its launcher, following the "
+                       "boxes above. Then start the game there as always. Remove puts the old command "
+                       "back. Close the launcher first.", "soft")]
+        self.games = box(True, 10)
+        refresh = button("Refresh", self.refresh_games)
+        self.all_games = button("Use Horn for all", self.all_with_horn, "go")
+        refresh.connect("map", lambda _: self.refresh_games())
+        cards += [box(False, 8, self.all_games, refresh), self.games]
+        above = len(cards)
         for app in sorted(Gio.AppInfo.get_all(), key=lambda a: a.get_display_name().lower()):
             is_game = (isinstance(app, Gio.DesktopAppInfo) and app.should_show()
                        and "Game" in (app.get_categories() or "").split(";"))
-            if is_game and app.get_commandline():
+            # Shortcuts to a launcher's games are in the list above.
+            if is_game and app.get_commandline() and not re.search(r"(steam|heroic)://|lutris:|bottles-cli",
+                                                                   app.get_commandline()):
                 cards.append(self.card(label(app.get_display_name(), "name"),
                                        button("Play", lambda a=app: self.play(a))))
+        if len(cards) > above:
+            cards.insert(above, label("Other games", "name", margin_top=8))
         return cards
+
+    def refresh_games(self):
+        clear(self.games)
+        self.found, problems = horn_launchers.games()
+        notes = horn_launchers.read_json(horn_launchers.notes_file())
+        self.without = []
+        for game in self.found:
+            try:
+                state = horn_launchers.state(game, notes)
+            except (OSError, ValueError) as e:
+                problems.append(f"{game.title}: {e}")
+                continue
+            if state == "off":
+                self.without.append(game)
+            info = box(True, 4, label(game.title, "name"), label(game.launcher, "soft"))
+            if game.boxed:
+                info.append(label(f"horn run does not work here, because {game.launcher} is installed through "
+                                  f"{game.boxed}. Use Horn only sets the graphics options.", "old"))
+            side = (label("Set by you", "tag", "l1", wrap=False) if state == "manual"
+                    else button("Remove", lambda g=game: self.change_games([g], horn_launchers.remove))
+                    if state == "on"
+                    else button("Use Horn", lambda g=game: self.change_games([g], self.add_horn), "go"))
+            self.games.append(self.card(info, side))
+        self.all_games.set_sensitive(bool(self.without))
+        if not self.found:
+            self.games.append(label("No installed games found.", "soft"))
+        if self.found and self.game_command()[0] == os.environ.get("APPIMAGE"):
+            problems.append("Your games start this Horn AppImage. Press Remove before you move, rename or delete "
+                            "it, or they will not start.")
+        for text in problems:
+            self.games.append(label(text, "soft"))
+
+    def add_horn(self, game):
+        horn_launchers.add(game, self.game_command(), self.no_vsync.get_active(),
+                           not self.prefer_amd.get_active())
+
+    def all_with_horn(self):
+        self.change_games(self.without, self.add_horn)
+
+    def change_games(self, games, action):
+        problems = {}
+        for game in games:
+            try:
+                action(game)
+            except (OSError, ValueError) as e:
+                problems.setdefault(str(e), []).append(game.title)
+        self.refresh_games()
+        if problems:
+            self.show_problem("\n\n".join(f"{', '.join(t)}: {e}" for e, t in problems.items()),
+                              "Some games were not changed")
+        else:
+            self.status.set_text("Done. Start the game in its launcher as always.")
 
     def game_command(self):
         program = ["horn"] if horn.has_tool("horn") else horn.self_command()
@@ -329,8 +423,64 @@ class Window(Gtk.ApplicationWindow):
 
     def play(self, app):
         args = [a for a in shlex.split(app.get_commandline()) if not a.startswith("%")]
-        subprocess.Popen([*self.game_command(), *args], start_new_session=True)
+        subprocess.Popen([*self.game_command(), *args], start_new_session=True, env=horn.ENV)
         self.status.set_text(f"Started {app.get_display_name()}")
+
+    # ----- install apps -----
+
+    def apps_page(self):
+        self.app_checks, self.app_notes = {}, {}
+        self.extra = Gtk.Entry(placeholder_text="Other packages, for example: krita inkscape",
+                               hexpand=True)
+        go = button("Install selected", self.install_apps, "go")
+        cards = [label("Tick what you want. A terminal opens, shows every command and asks before it "
+                       "installs anything. Packages come from your distribution, the AUR or "
+                       "Flathub, not from Horn.", "soft"),
+                 box(False, 8, self.extra, go, button("Refresh", self.refresh_apps))]
+        for group, apps in horn_apps.APPS.items():
+            cards.append(label(group, "name", margin_top=8))
+            for app in apps:
+                check = Gtk.CheckButton()
+                check.update_property([Gtk.AccessibleProperty.LABEL], [app.title])
+                note = label("", "tag", "l1", wrap=False)
+                self.app_checks[app], self.app_notes[app] = check, note
+                cards.append(self.card(box(True, 4, label(app.title, "name"),
+                                           label(app.info, "soft")), box(False, 12, note, check)))
+        # Asking the package manager takes a moment, so only when the page is opened.
+        go.connect("map", lambda _: self.refresh_apps())
+        return cards
+
+    def refresh_apps(self):
+        have = horn_apps.installed()
+        titles = {"aur": "AUR", "aur-helper": "Arch", "flatpak": "Flathub", "pacman": "Arch",
+                  "apt": "apt", "dnf": "dnf", "zypper": "zypper"}
+        for app, check in self.app_checks.items():
+            found = horn_apps.source(app)
+            names = set(filter(None, app.names.values()))
+            done = bool(have & (names | {n + "-bin" for n in names}))
+            check.set_sensitive(bool(found) and not done)
+            if not check.get_sensitive():
+                check.set_active(False)
+            self.app_notes[app].set_text(
+                "Installed" if done else titles[found[0]] if found
+                else "Needs paru or yay" if "aur" in app.names and horn_apps.native() == "pacman"
+                else "Needs Flatpak" if "flatpak" in app.names else "Not for this system")
+
+    def install_apps(self):
+        apps = [a for a, check in self.app_checks.items() if check.get_active()]
+        try:
+            cmds = horn_apps.commands(apps, self.extra.get_text())
+        except ValueError as e:
+            self.show_problem(str(e), "Nothing was installed")
+            return
+        if not cmds:
+            self.status.set_text("Tick an app or type a package name first.")
+        elif horn_apps.open_terminal(cmds):
+            self.status.set_text("Continue in the terminal. Press Refresh when it is done.")
+        else:
+            self.get_clipboard().set(" && ".join(cmds))
+            self.show_problem("The command was copied. Paste it into a terminal:\n\n"
+                              + " && ".join(cmds), "No terminal program found")
 
     def startup_page(self):
         cards = [label("Programs that start when you log in. A change takes effect at the next "
@@ -346,7 +496,7 @@ class Window(Gtk.ApplicationWindow):
     def set_startup(self, name, enabled):
         try:
             horn.set_startup(name, enabled)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             self.show_problem(str(e))
 
     # ----- click test -----
@@ -392,88 +542,64 @@ class Window(Gtk.ApplicationWindow):
         self.gap.set_text("Click here as fast as you can")
         self.stats.set_text("No clicks yet")
 
-    # ----- latency test and boot flags -----
-
-    def latency_page(self):
-        self.results = box(True, 8)
-        self.measure = button("Measure (about 3 s)", self.start_measure, "go")
-        self.measure.set_halign(Gtk.Align.START)
-        return [label("Measures how late the kernel wakes a program that asked to sleep for 1 ms. "
-                      "Run it before and after a change, a few times each. Lower is better.",
-                      "soft"), self.measure, self.results]
-
-    def start_measure(self):
-        self.measure.set_sensitive(False)
-        on = len(self.active)
-
-        def work():
-            result = horn.measure()
-            GLib.idle_add(done, result)
-
-        def done(r):
-            self.results.prepend(self.card(label(
-                f"Median {r[0]:.0f} µs    p99 {r[1]:.0f} µs    worst {r[2]:.0f} µs    "
-                f"({on} tweaks on)", "name")))
-            self.measure.set_sensitive(True)
-        threading.Thread(target=work, daemon=True).start()
-
     # ----- before and after -----
 
     def compare_page(self):
         self.speed = box(True, 8)
         self.changes = box(True, 8)
-        self.measure_buttons = [button("Measure before", lambda: self.compare("before"), "go"),
-                                button("Measure after", lambda: self.compare("after"), "go")]
-        self.show_speed(horn.load_measurements())
+        go = button("Compare now", self.compare, "go")
+        go.set_halign(Gtk.Align.START)
+        self.show_speed(horn.load_comparison())
         return [label("Speed", "name"),
-                label("Measure before with tweaks off, apply your tweaks, then measure after. Each "
-                      "takes about 6 seconds. Results are kept when you close Horn. This is the "
-                      "delay before a waiting program runs again, not FPS. Lower is better.",
-                      "soft"),
-                box(False, 8, *self.measure_buttons), self.speed,
+                label("Horn switches your tweaks off and on 7 times and measures both. It takes up to a "
+                      "minute, asks for your password, and leaves the tweaks on. Do not use the "
+                      "computer meanwhile. These are delays inside the system, not FPS.", "soft"),
+                go, self.speed,
                 label("Settings changed by Horn", "name", margin_top=12), self.changes]
 
-    def compare(self, which):
-        for b in self.measure_buttons:
-            b.set_sensitive(False)
-        self.status.set_text("Measuring…")
-        on = len(self.active)
+    def compare(self):
+        if not any(horn.BY_ID[i].scope == "system" for i in self.active):
+            self.show_problem("Turn on some tweaks and press Apply first.", "Nothing to compare yet")
+            return
+        self.run_root(["compare", "--json"], self.compared)
+        self.status.set_text("Measuring for up to a minute. Do not use the computer…")
 
-        def work():
-            try:
-                data, error = horn.save_measurement(which, on), None
-            except OSError as e:
-                data, error = horn.load_measurements(), str(e)
-            GLib.idle_add(done, data, error)
-
-        def done(data, error):
-            for b in self.measure_buttons:
-                b.set_sensitive(True)
+    def compared(self, code, err):
+        self.idle()
+        self.refresh()
+        if code in (126, 127):
+            self.status.set_text("Cancelled. Nothing changed.")
+        elif code:
+            self.show_problem(err, "The comparison did not finish")
+        else:
+            data = json.loads(self.root_out)
+            horn.save_comparison(data)
             self.show_speed(data)
-            self.count()
-            if error:
-                self.show_problem(error)
-        threading.Thread(target=work, daemon=True).start()
+            if data["problems"]:
+                self.show_problem("\n".join(data["problems"]))
 
     def show_speed(self, data):
         clear(self.speed)
+        if not data:
+            self.speed.append(label("Not measured yet.", "soft"))
+            return
         grid = Gtk.Grid(column_spacing=28, row_spacing=6, hexpand=True)
-        rows = [("", "Usual delay", "Worst 1 in 100", "Measured")]
-        for which in ("before", "after"):
-            m = data.get(which)
-            rows.append((which.capitalize(), *(f"{horn.middle(m[k]):.0f} µs"
-                                               for k in ("median", "p99")),
-                         f"{m['date']}, {m['tweaks']} tweaks on") if m
-                        else (which.capitalize(), "–", "–", "Not measured yet"))
-        if len(data) == 2:
-            before, after = data["before"], data["after"]
-            rows.append(("Result", *(horn.verdict(before[k], after[k]) for k in ("median", "p99")),
-                         "Same tweaks both times" if before["tweaks"] == after["tweaks"] else ""))
+        rows = [("", "Tweaks off", "Tweaks on", "Difference")]
+        percents = [0]
+        for key, (title, unit) in horn.SPEEDS.items():
+            off, on = data["off"][key], data["on"][key]
+            percents.append(horn.difference(off, on))
+            rows.append((title, *(f"{min(v):.{0 if unit == 'µs' else 2}f} {unit}" for v in (off, on)),
+                         horn.difference_text(percents[-1])))
         for y, row in enumerate(rows):
             for x, text in enumerate(row):
-                strong = y and (x == 0 or row[0] == "Result")
-                grid.attach(label(text, "name" if strong else "soft", wrap=False), x, y, 1, 1)
+                style = "name" if y and x in (0, 3) else "soft"
+                if x == 3 and abs(percents[y]) >= horn.NOISE:
+                    style = "new" if percents[y] > 0 else "old"
+                grid.attach(label(text, style, wrap=False), x, y, 1, 1)
         self.speed.append(self.card(grid))
+        self.speed.append(label(f"{data['date']}, {data['tweaks']} tweaks compared, best of "
+                                f"{len(data['on']['wake'])} runs each. Differences under {horn.NOISE}% can be chance.", "soft"))
 
     def show_changes(self, saved):
         clear(self.changes)
@@ -498,6 +624,8 @@ class Window(Gtk.ApplicationWindow):
         if not saved:
             self.changes.append(label("Nothing yet. Turn on some tweaks and press Apply.", "soft"))
 
+    # ----- boot flags -----
+
     def flag_page(self):
         try:
             with open("/proc/cmdline") as f:
@@ -515,6 +643,7 @@ class Window(Gtk.ApplicationWindow):
 
 
 def run():
+    GLib.set_prgname("local.horn.Horn")  # X11 finds the icon by this name
     app = Gtk.Application(application_id="local.horn.Horn")
 
     def activate(app):

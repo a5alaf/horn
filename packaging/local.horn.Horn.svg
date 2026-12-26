@@ -1,5 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="4" y="4" width="120" height="120" rx="28" fill="#1b2125"/>
-  <path d="M26 96C62 98 88 76 96 26C110 74 84 112 34 110C26 110 22 104 26 96Z" fill="#e3a13a"/>
-  <path d="M46 95L54 109M65 87L77 101M80 72L95 82" stroke="#1b2125" stroke-width="6" stroke-linecap="round"/>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a343a"/><stop offset="1" stop-color="#14181b"/></linearGradient>
+    <linearGradient id="horn" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffd58a"/><stop offset=".55" stop-color="#e3a13a"/><stop offset="1" stop-color="#b9731c"/></linearGradient>
+  </defs>
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg)"/>
+  <!-- An H made of two bull horns; the bar between them is a lightning bolt. -->
+  <g fill="url(#horn)">
+    <path id="l" d="M30 18C16 38 18 60 34 70V104C34 107 36 109 39 109H46C49 109 51 107 51 104V62C51 58 49 55 45 53C33 47 27 35 30 18Z"/>
+    <path d="M98 18C112 38 110 60 94 70V104C94 107 92 109 89 109H82C79 109 77 107 77 104V62C77 58 79 55 83 53C95 47 101 35 98 18Z"/>
+  </g>
+  <path d="M71 44L43 80H60L55 106L85 68H67Z" fill="#fff3d6" stroke="#1b2125" stroke-width="5" stroke-linejoin="round"/>
 </svg>

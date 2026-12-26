@@ -1,2 +1,20 @@
+# Built packages
 dist/
+
+# Python
 __pycache__/
+*.py[cod]
+.venv/
+
+# Compiler leftovers
+*.build/
+*.dist/
+*.onefile-build/
+
+# Editors and desktops
+.idea/
+.vscode/
+*.swp
+*~
+.directory
+.DS_Store

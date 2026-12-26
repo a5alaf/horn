@@ -1,6 +1,7 @@
 [Unit]
 Description=Re-apply Horn performance tweaks
-After=systemd-sysctl.service systemd-tmpfiles-setup.service power-profiles-daemon.service tlp.service scx_loader.service
+# TLP starts after multi-user.target, so Horn must too, or systemd drops Horn to break the circle.
+After=multi-user.target systemd-sysctl.service systemd-tmpfiles-setup.service power-profiles-daemon.service tlp.service scx_loader.service
 
 [Service]
 Type=oneshot

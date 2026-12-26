@@ -5,6 +5,8 @@ from pathlib import Path
 from unittest import mock
 
 import horn
+import horn_apps
+import horn_launchers
 
 CPU0 = "/sys/devices/system/cpu/cpufreq/policy0/"
 FILES = {
@@ -34,6 +36,8 @@ class HornTest(unittest.TestCase):
         patch = mock.patch.object(horn, "ROOT", tmp.name)
         patch.start()
         self.addCleanup(patch.stop)
+        horn.nvidia_cards.cache_clear()
+        horn_apps.available.cache_clear()
         for path, text in FILES.items():
             self.put(path, text)
 
@@ -141,6 +145,13 @@ class HornTest(unittest.TestCase):
         horn.change([], None)
         self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
 
+    def test_startup_app_with_a_space_after_its_header(self):
+        mine, _ = horn.autostart_dirs()
+        mine.mkdir(parents=True)
+        (mine / "a.desktop").write_text("[Desktop Entry] \nName=A\n")
+        horn.set_startup("a.desktop", False)
+        self.assertEqual(horn.startup_apps(), [("a.desktop", "A", False)])
+
     def test_broken_autostart_link_is_skipped(self):
         mine, _ = horn.autostart_dirs()
         mine.mkdir(parents=True)
@@ -182,17 +193,197 @@ class HornTest(unittest.TestCase):
         self.assertEqual(horn.value_changes(saved),
                          [("devices/system/cpu/cpu*/cpuidle/state*/disable", "0", "1", 3)])
 
-    def test_verdict_needs_a_clear_difference(self):
-        self.assertEqual(horn.verdict([100, 110, 90], [50, 55, 45]), "50% lower delay")
-        self.assertEqual(horn.verdict([50, 55, 45], [100, 110, 90]), "100% higher delay")
-        self.assertEqual(horn.verdict([100, 110, 90], [95, 80, 85]), "Too close to call")
+    def test_difference_always_gives_a_number(self):
+        for off, on, text in (([100, 110, 900], [50, 700, 45], "55% faster"),
+                              ([50, 55], [100, 110], "100% slower"),
+                              ([100, 100], [98, 103], "2.0% faster"), ([50, 60], [50, 50], "same")):
+            self.assertEqual(horn.difference_text(horn.difference(off, on)), text)
 
-    def test_measurements_are_kept(self):
-        with mock.patch.object(horn, "measure", lambda n: (60.0, 200.0, 300.0)):
-            horn.save_measurement("before", 0)
-            horn.save_measurement("after", 21)
-        data = horn.load_measurements()
-        self.assertEqual((data["before"]["tweaks"], data["after"]["tweaks"]), (0, 21))
+    def test_compare_measures_both_sides_and_leaves_the_tweaks_on(self):
+        self.assertEqual(horn.change(["swap", "max-maps"]), {})
+        wanted = horn.load()["wanted"]
+
+        def values():
+            return dict.fromkeys(horn.SPEEDS, float(self.get("/proc/sys/vm/swappiness")))
+        with mock.patch.object(horn, "measure_all", values), mock.patch.object(horn.time, "sleep"):
+            data = horn.compare(2)
+            self.assertEqual((data["off"]["wake"], data["on"]["wake"]), ([60, 60], [150, 150]))
+            with mock.patch.object(horn, "measure_all", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    horn.compare(2)
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "150")
+        self.assertEqual((horn.load()["wanted"], set(horn.load()["saved"])), (wanted, set(wanted)))
+        horn.change([], None)
+        self.assertEqual(self.get("/proc/sys/vm/swappiness"), "60")
+
+    def test_real_measurements_work(self):
+        self.assertTrue(all(v > 0 for v in horn.measure_all().values()))
+
+    def test_root_never_starts_another_appimage(self):
+        with mock.patch.dict(horn.os.environ, APPIMAGE="/opt/Other.AppImage", APPDIR="/tmp/.mount_Other"):
+            self.assertNotIn("/opt/Other.AppImage", horn.self_command())
+        with mock.patch.dict(horn.os.environ, APPIMAGE="/opt/Horn.AppImage",
+                             APPDIR=str(Path(horn.__file__).resolve().parent)):
+            self.assertEqual(horn.self_command(), ["/opt/Horn.AppImage"])
+
+    # ----- launchers -----
+
+    def launcher_game(self, launcher):
+        found, problems = horn_launchers.games()
+        self.assertEqual(problems, [])
+        return next(g for g in found if g.launcher == launcher)
+
+    def switch(self, launcher, file, expected, command=("horn", "run", "--"), saved=str):
+        """Add Horn, compare the setting, remove Horn, and expect the old setting. saved() rewrites the
+        file the way the launcher does."""
+        file = horn_launchers.home(file)
+        old = self.launcher_game(launcher).get()
+        with mock.patch.object(horn, "own_processes", lambda _: []):
+            horn_launchers.add(self.launcher_game(launcher), list(command))
+            Path(file).write_text(saved(Path(file).read_text()))
+            game = self.launcher_game(launcher)
+            self.assertEqual((game.get(), horn_launchers.state(game)), (expected, "on"))
+            changed = Path(file).read_text()
+            horn_launchers.add(game, list(command))  # a second press changes nothing
+            self.assertEqual(Path(file).read_text(), changed)
+            self.assertEqual(horn_launchers.remove_all(), {})
+        self.assertEqual(self.launcher_game(launcher).get() or None, old or None)
+        return changed
+
+    def home_file(self, path, text):
+        file = Path(horn_launchers.home(path))
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(text)
+
+    def steam(self, root, options):
+        self.home_file(root + "/steamapps/libraryfolders.vdf", '"libraryfolders"\n{\n}\n')
+        self.home_file(root + "/steamapps/appmanifest_10.acf",
+                       '"AppState"\n{\n\t"appid"\t\t"10"\n\t"name"\t\t"Counter-Strike"\n}\n')
+        self.home_file(root + "/userdata/7/config/localconfig.vdf",
+                       '"UserLocalConfigStore"\n{\n\t"Software"\n\t{\n\t\t"valve"\n\t\t{\n\t\t\t"Steam"\n'
+                       '\t\t\t{\n\t\t\t\t"apps"\n\t\t\t\t{\n\t\t\t\t\t"20"\n\t\t\t\t\t{\n\t\t\t\t\t}\n'
+                       + options + '\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n\t"other"\t\t"a \\"{\\" b"\n}\n')
+
+    def test_steam_run_command(self):
+        root, file = ".local/share/Steam", ".local/share/Steam/userdata/7/config/localconfig.vdf"
+        entry = '\t\t\t\t\t"10"\n\t\t\t\t\t{\n\t\t\t\t\t\t"LaunchOptions"\t\t"%s"\n\t\t\t\t\t}\n'
+        for options, expected in (
+                ("", "horn run -- %command%"),
+                (entry % "-novid", "horn run -- %command% -novid"),
+                (entry % "A=\\\"x y\\\" %command% -w", 'A="x y" horn run -- %command% -w')):
+            self.steam(root, options)
+            before = Path(horn_launchers.home(file)).read_text()
+            self.switch("Steam", file, expected)
+            if options:
+                self.assertEqual(Path(horn_launchers.home(file)).read_text(), before)
+
+    def test_open_steam_is_not_changed(self):
+        self.steam(".local/share/Steam", "")
+        with mock.patch.object(horn, "own_processes", lambda _: [1]), self.assertRaises(ValueError):
+            horn_launchers.add(self.launcher_game("Steam"), ["horn", "run", "--"])
+        self.assertIsNone(self.launcher_game("Steam").get())
+
+    def test_flatpak_steam_gets_settings_and_not_horn(self):
+        root = ".var/app/com.valvesoftware.Steam/.local/share/Steam"
+        self.steam(root, "")
+        self.switch("Steam", root + "/userdata/7/config/localconfig.vdf",
+                    "env MESA_SHADER_CACHE_MAX_SIZE=12G mesa_glthread=true %command%")
+
+    def test_user_edits_survive_removal(self):
+        self.steam(".local/share/Steam", "")
+        with mock.patch.object(horn, "own_processes", lambda _: []):
+            horn_launchers.add(self.launcher_game("Steam"), ["horn", "run", "--"])
+            game = self.launcher_game("Steam")
+            game.put(game.get() + " -novid")
+            horn_launchers.remove(game)
+        self.assertEqual(self.launcher_game("Steam").get(), "%command% -novid")
+
+    def test_heroic_run_command(self):
+        root = ".config/heroic/"
+        self.home_file(root + "legendaryConfig/legendary/installed.json", '{"Fox": {"title": "Fox Game"}}')
+        self.home_file(root + "config.json", '{"defaultSettings": {"wrapperOptions": [{"exe": "x", "args": ""}]}}')
+        changed = self.switch("Heroic", root + "GamesConfig/Fox.json",
+                              [{"exe": "horn", "args": "run --"}, {"exe": "x", "args": ""}])
+        self.assertIn('"explicit": true', changed)
+
+    def lutris_game(self, root, text):
+        self.home_file(root + "games/fox-1.yml", text)
+        Path(horn_launchers.home(root + "pga.db")).unlink(missing_ok=True)
+        db = horn_launchers.sqlite3.connect(horn_launchers.home(root + "pga.db"))
+        db.execute("CREATE TABLE games (name, configpath, installed, runner)")
+        db.execute("INSERT INTO games VALUES ('Fox', 'fox-1', 1, 'linux')")
+        db.commit()
+        db.close()
+
+    def test_lutris_run_command(self):
+        root = ".local/share/lutris/"
+        for text in ("game:\n  exe: /g\nsystem: {}\n", "game:\n  exe: /g\n",
+                     "system:\n  env:\n    A: b\n  prefix_command: 'mangohud'\ngame:\n  exe: /g\n"):
+            self.lutris_game(root, text)
+            changed = self.switch("Lutris", root + "games/fox-1.yml",
+                                  "horn run -- mangohud" if "mangohud" in text else "horn run --")
+            self.assertIn("  exe: /g\n", changed)
+            self.assertIn('\n  prefix_command: "horn run --', "\n" + changed)
+
+    def test_bottles_run_command(self):
+        root = ".var/app/com.usebottles.bottles/data/bottles/bottles/B/bottle.yml"
+        self.home_file(root, "Name: B\nExternal_Programs:\n  ab-1:\n    arguments: ''\n    name: Fox\n"
+                             "    path: C:\\fox.exe\nRunner: wine\n")
+        changed = self.switch("Bottles", root,
+                              "env MESA_SHADER_CACHE_MAX_SIZE=12G mesa_glthread=true %command%")
+        self.assertIn("    name: Fox\n    path: C:\\fox.exe\nRunner: wine\n", changed)
+
+    def test_bottles_file_as_bottles_writes_it(self):
+        """4 spaces, and long values on two lines, in each of YAML's three styles."""
+        root = ".var/app/com.usebottles.bottles/data/bottles/bottles/B/bottle.yml"
+        command = "env MESA_SHADER_CACHE_MAX_SIZE=12G mesa_glthread=true %command%"
+        for first, second in (("", ""), ("'", "'"), ('"', '"')):
+            old = "External_Programs:\n    ab-1:\n        arguments: ''\n        name: Fox\nName: B\n"
+            self.home_file(root, old)
+            split = command.replace(" mesa", ("\\\n            \\ " if first == '"' else "\n            ") + "mesa")
+            changed = self.switch("Bottles", root, command, saved=lambda text: text.replace(
+                f'"{command}"', first + split + second))
+            self.assertIn("\n            ", changed)
+            self.assertEqual(self.launcher_game("Bottles").get(), "")
+            self.assertEqual(Path(horn_launchers.home(root)).read_text(), old.replace("''", '""'))
+
+    def test_prism_run_command(self):
+        root = ".local/share/PrismLauncher/"
+        self.home_file(root + "prismlauncher.cfg", "[General]\nPreLaunchCommand=hello\nInstanceDir=instances\n")
+        self.home_file(root + "instances/a/instance.cfg", "[General]\nOverrideCommands=false\nname=Fox\n")
+        changed = self.switch("Prism Launcher", root + "instances/a/instance.cfg", "horn run --")
+        self.assertIn("PreLaunchCommand=hello\n", changed)
+
+    def test_yaml_letters(self):
+        self.assertEqual(horn_launchers.yaml_get('name: "Pok\\xE9mon \\U0001F525 C:\\\\xE9"\n', ["name"]),
+                         "Pok\u00e9mon \U0001f525 C:\\xE9")
+
+    def test_prism_puts_the_command_in_quotes(self):
+        root = ".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher/"
+        file = root + "instances/a/instance.cfg"
+        self.home_file(root + "prismlauncher.cfg", '[General]\nWrapperCommand="x --a=\\"b c\\""\n')
+        self.home_file(file, "[General]\nOverrideCommands=false\nname=Fox\n")
+        changed = self.switch("Prism Launcher", file,
+                              'env MESA_SHADER_CACHE_MAX_SIZE=12G mesa_glthread=true x --a="b c"')
+        self.assertIn('WrapperCommand="env MESA', changed)
+        self.assertIn("OverrideCommands=false", Path(horn_launchers.home(file)).read_text())
+
+    def test_lutris_keeps_the_wrapper_of_the_runner(self):
+        root = ".local/share/lutris/"
+        self.home_file(root + "system.yml", "system:\n  prefix_command: other\n")
+        self.home_file(root + "runners/linux.yml", "system:\n  prefix_command: mangohud\n")
+        self.lutris_game(root, "game:\n  exe: /g\n")
+        self.switch("Lutris", root + "games/fox-1.yml", "horn run -- mangohud")
+
+    def test_uninstalled_steam_game_lets_go_of_horn(self):
+        self.steam(".local/share/Steam", "")
+        with mock.patch.object(horn, "own_processes", lambda _: []):
+            game = self.launcher_game("Steam")
+            horn_launchers.add(game, ["horn", "run", "--"])
+            Path(horn_launchers.home(".local/share/Steam/steamapps/appmanifest_10.acf")).unlink()
+            self.assertEqual(horn_launchers.remove_all(), {})
+        self.assertEqual(game.get(), "")
+        self.assertEqual(horn_launchers.read_json(horn_launchers.notes_file()), {})
 
     def card(self, number, address, vendor, device, memory=None, discrete=False):
         real = f"/sys/devices/pci0000:00/{address}"
@@ -259,7 +450,7 @@ class HornTest(unittest.TestCase):
 
         def smi(*cmd):
             calls.append(cmd[1:])
-            return "0, 2100\n1, [N/A]\n"
+            return "0, 2100, 300.00\n1, [N/A], [N/A]\n"
         with mock.patch.object(horn, "tool", smi), mock.patch.object(horn, "has_tool", bool):
             self.assertEqual(horn.change(["nvidia-clock"]), {})
             self.assertIn(("-i", "0", "-lgc", "2100,2100"), calls)
@@ -333,6 +524,58 @@ class HornTest(unittest.TestCase):
         self.card(0, "0000:05:00.0", "0x1002", "0x1900", 512 << 20)
         with mock.patch.object(horn.os, "sysconf", lambda _: 4096):
             self.assertIn("ttm.pages_limit=12582912", dict(horn.boot_flags()))  # 48 of 64 GB
+
+    def test_window_helpers_work_without_systemd(self):
+        with mock.patch.object(horn, "has_tool", lambda _: False):
+            self.assertFalse(horn.persistent())
+
+    def system(self, os_release, *tools):
+        self.put("/etc/os-release", os_release)
+        patch = mock.patch.object(horn, "has_tool", lambda t: t in tools)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def app(self, title):
+        return next(a for group in horn_apps.APPS.values() for a in group if a.title == title)
+
+    def test_apps_use_the_systems_own_package_manager(self):
+        # Zypper and apt can be installed on Arch, but using them there breaks it.
+        self.system("ID=cachyos\nID_LIKE=arch\n", "pacman", "paru", "zypper", "apt", "flatpak")
+        self.assertEqual(horn_apps.source(self.app("VLC")), ("pacman", "vlc"))
+        self.assertEqual(horn_apps.commands([self.app("VLC"), self.app("ArtCraft")], "krita"),
+                         ["sudo pacman -S --needed vlc", "paru -S --needed artcraft krita"])
+
+    def test_apps_on_ubuntu_and_unknown_systems(self):
+        self.system('ID=ubuntu\nID_LIKE=debian\n', "apt", "flatpak")
+        self.assertIsNone(horn_apps.source(self.app("ArtCraft")))
+        cmds = horn_apps.commands([self.app("VLC"), self.app("Discord")])
+        self.assertEqual(cmds[:2], ["sudo apt update", "sudo apt install vlc"])
+        self.assertIn("com.discordapp.Discord", cmds[-1])
+        self.put("/etc/os-release", "ID=nixos\n")
+        self.assertEqual(horn_apps.source(self.app("VLC")), ("flatpak", "org.videolan.VLC"))
+        with self.assertRaises(ValueError):
+            horn_apps.commands([], "krita")
+
+    def test_systems_with_read_only_files_use_flatpak(self):
+        self.system("ID=steamos\nID_LIKE=arch\n", "pacman", "flatpak")
+        self.assertEqual(horn_apps.source(self.app("VLC"))[0], "flatpak")
+        self.system("ID=bazzite\nID_LIKE=fedora\n", "dnf", "flatpak")
+        self.put("/run/ostree-booted", "")
+        self.assertEqual(horn_apps.source(self.app("VLC"))[0], "flatpak")
+
+    def test_a_package_the_system_lacks_does_not_stop_the_rest(self):
+        self.system("ID=debian\n", "apt", "flatpak")
+        with mock.patch.object(horn_apps, "available", lambda _: {"vlc"}):
+            cmds = horn_apps.commands([self.app("VLC"), self.app("Lutris")])
+        self.assertIn("sudo apt install vlc", cmds)
+        self.assertIn("net.lutris.Lutris", cmds[-1])
+
+    def test_typed_package_names_cannot_run_commands(self):
+        self.system("ID=arch\n", "pacman")
+        for bad in ("vlc;reboot", "$(reboot)", "--overwrite=*", "a&&b", "`id`", "vlc-"):
+            with self.assertRaises(ValueError):
+                horn_apps.commands([], bad)
+        self.assertEqual(horn_apps.commands([], ""), [])
 
     def test_single_amd_card_is_left_as_default(self):
         self.card(0, "0000:03:00.0", "0x1002", "0x744c", 24 << 30, True)
