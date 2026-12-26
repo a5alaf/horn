@@ -1,0 +1,519 @@
+"""Horn's window. It never writes settings itself: Apply runs horn.py through pkexec."""
+import os
+import shlex
+import subprocess
+import threading
+from pathlib import Path
+
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+import horn  # noqa: E402
+
+LEVELS = {1: "Safe", 2: "Trade-off", 3: "Extreme"}
+CSS = """
+window { background: #14181b; color: #e9e4d8; }
+headerbar, .foot { background: #1b2125; color: #e9e4d8; box-shadow: none; }
+.foot { padding: 12px 18px; }
+.side { background: #1b2125; }
+.nav { background: #1b2125; padding: 8px; }
+.nav row { background: none; border-radius: 8px; padding: 6px 14px; color: #b9b8b0; }
+.nav row:selected { background: #e3a13a; color: #14181b; font-weight: 700; }
+.card { background: #1f262a; border-radius: 12px; padding: 14px 18px; }
+.name { font-size: 15px; font-weight: 700; }
+.heading { font-size: 24px; font-weight: 800; }
+.soft { color: #a9aaa3; }
+.tag { border-radius: 6px; padding: 1px 8px; font-size: 12px; font-weight: 700; }
+.l1 { background: #24483d; color: #a5e3c8; }
+.l2 { background: #4d3c1c; color: #f5cf87; }
+.l3 { background: #57281f; color: #ffb9a6; }
+.pad { background: #28323a; border: 2px dashed #e3a13a; border-radius: 16px; }
+.big { font-size: 32px; font-weight: 800; }
+button { background: #2b343a; color: #e9e4d8; border: none; padding: 6px 14px; box-shadow: none; text-shadow: none; }
+button:hover { background: #374249; }
+button.go { background: #e3a13a; color: #14181b; font-weight: 700; }
+.bugs { background: none; color: #6fdc97; font-weight: 700; padding: 8px 12px; }
+.bugs:hover { background: #24483d; }
+.old { color: #ffb9a6; }
+.new { color: #6fdc97; font-weight: 700; }
+.hint { color: #a9aaa3; font-size: 12px; }
+button:disabled { opacity: 0.45; }
+windowcontrols button, windowcontrols button:hover { background: none; padding: 4px; }
+windowcontrols button image { color: #e9e4d8; background: #2b343a; }
+switch:checked { background: #e3a13a; }
+"""
+
+
+def label(text, *classes, wrap=True, **props):
+    w = Gtk.Label(label=text, xalign=0, wrap=wrap, **props)
+    for c in classes:
+        w.add_css_class(c)
+    return w
+
+
+def box(vertical=True, spacing=8, *children):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if vertical else Gtk.Orientation.HORIZONTAL,
+                spacing=spacing)
+    for c in children:
+        b.append(c)
+    return b
+
+
+def clear(parent):
+    while child := parent.get_first_child():
+        parent.remove(child)
+
+
+def button(text, action, *classes):
+    b = Gtk.Button(label=text, valign=Gtk.Align.CENTER)
+    b.connect("clicked", lambda *_: action())
+    for c in classes:
+        b.add_css_class(c)
+    return b
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Horn", default_width=1000, default_height=720)
+        self.switches, self.notes = {}, {}
+        self.supported = {t.id for t in horn.TWEAKS if horn.targets(t)}
+        self.pending_user = None
+        self.last_click = None
+        self.presses, self.fast, self.shortest = 0, 0, None
+
+        self.stack = Gtk.Stack(hexpand=True, vexpand=True)
+        self.nav = Gtk.ListBox()
+        self.nav.add_css_class("nav")
+        self.nav.connect("row-selected", lambda _, row: row and
+                         self.stack.set_visible_child_name(row.page))
+        for group in dict.fromkeys(t.group for t in horn.TWEAKS):
+            self.add_page(group, [self.tweak_card(t) for t in horn.TWEAKS if t.group == group])
+        self.add_page("Games", self.games_page())
+        self.add_page("Startup apps", self.startup_page())
+        self.add_page("Click test", self.click_page())
+        self.add_page("Latency test", self.latency_page())
+        self.add_page("Boot flags", self.flag_page())
+        self.add_page("Before and after", self.compare_page())
+
+        head = Gtk.HeaderBar()
+        self.profiles = box(False, 6, *[button(n.capitalize(), lambda n=n: self.pick(n))
+                                        for n in horn.PROFILES],
+                            button("None", lambda: self.pick(None)))
+        head.pack_start(self.profiles)
+        self.set_titlebar(head)
+
+        self.status = label("", "soft", hexpand=True)
+        self.keep = Gtk.CheckButton(label="Keep after reboot")
+        self.keep.set_active(horn.persistent())
+        self.keep.set_sensitive(horn.can_persist())
+        self.keep.set_tooltip_text("Needs an installed package or install.sh")
+        self.keep_handler = self.keep.connect("toggled", self.set_persistent)
+        self.go = button("Apply", self.apply, "go")
+        foot = box(False, 14, self.status, self.keep, self.go)
+        foot.add_css_class("foot")
+
+        # The list scrolls on small screens, so Report Bugs always stays visible below it.
+        nav = Gtk.ScrolledWindow(child=self.nav, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                 vexpand=True)
+        side = box(True, 0, nav, self.bug_link())
+        side.add_css_class("side")
+        self.set_child(box(True, 0, box(False, 0, side, self.stack), foot))
+        self.nav.select_row(self.nav.get_row_at_index(0))
+        self.refresh()
+
+    def bug_link(self):
+        icon = Gtk.Image.new_from_file(str(Path(__file__).with_name("bug.png")))
+        icon.set_pixel_size(24)
+        link = Gtk.Button(child=box(False, 8, icon, label("Report Bugs", wrap=False)),
+                          tooltip_text=horn.BUGS_URL)
+        link.add_css_class("bugs")
+        link.connect("clicked", lambda *_: Gtk.UriLauncher(uri=horn.BUGS_URL).launch(self))
+        hint = label("Found a bug?\nReport it here on GitHub.", "hint", wrap=False, margin_start=12)
+        out = box(True, 4, link, hint)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(out, f"set_margin_{side}")(10)
+        return out
+
+    def add_page(self, title, cards):
+        page = box(True, 10, label(title, "heading"), *cards)
+        for side in ("top", "bottom", "start", "end"):
+            getattr(page, f"set_margin_{side}")(20)
+        self.stack.add_named(Gtk.ScrolledWindow(child=page, hscrollbar_policy=2), title)
+        row = Gtk.ListBoxRow(child=label(title, wrap=False))
+        row.page = title
+        self.nav.append(row)
+
+    def card(self, main, side=None):
+        main.set_hexpand(True)
+        c = box(False, 16, main)
+        if side:
+            side.set_valign(Gtk.Align.CENTER)
+            c.append(side)
+        c.add_css_class("card")
+        return c
+
+    # ----- tweaks -----
+
+    def tweak_card(self, t):
+        sw = Gtk.Switch(sensitive=t.id in self.supported)
+        sw.update_property([Gtk.AccessibleProperty.LABEL], [t.title])
+        sw.connect("notify::active", lambda *_: self.count())
+        note = label("", "soft")
+        self.switches[t.id], self.notes[t.id] = sw, note
+        title = box(False, 10, label(t.title, "name", wrap=False),
+                    label(LEVELS[t.level], "tag", f"l{t.level}", wrap=False,
+                          valign=Gtk.Align.CENTER))
+        return self.card(box(True, 4, title, label(t.info, "soft"), note), sw)
+
+    def chosen(self):
+        return [i for i, sw in self.switches.items() if sw.get_active()]
+
+    def pick(self, profile):
+        level = horn.PROFILES.get(profile, 0)
+        for i, sw in self.switches.items():
+            sw.set_active(i in self.supported and horn.BY_ID[i].level <= level)
+
+    def refresh(self):
+        saved = {i: old for scope in horn.STATE for i, old in horn.load(scope)["saved"].items()
+                 if i in horn.BY_ID}
+        self.active = set(saved)
+        self.drifted = {i for i in self.active if horn.drifted(horn.BY_ID[i])}
+        for i, sw in self.switches.items():
+            t = horn.BY_ID[i]
+            sw.set_active(i in self.active)
+            sw.set_sensitive(i in self.supported or i in self.active)
+            self.notes[i].set_text(
+                "Not available on this machine" if i not in self.supported
+                else "On, but the system uses another value now. Press Apply to set it again."
+                if i in self.drifted
+                else "On" if i in self.active
+                else "Your system already uses this value" if horn.is_live(t) else "Off")
+        self.show_changes(saved)
+        self.count()
+
+    def count(self):
+        if not hasattr(self, "active"):
+            return
+        n = len((set(self.chosen()) ^ self.active) | self.drifted)
+        self.go.set_sensitive(n > 0)
+        self.status.set_text(f"{n} change{'s' * (n != 1)} not applied" if n
+                             else f"{len(self.active)} tweaks on")
+
+    def apply(self):
+        scopes = {s: {i for i in self.chosen() if horn.BY_ID[i].scope == s} for s in horn.STATE}
+        intact = self.active - self.drifted
+        # A tweak that drifted differs from "chosen" either way, so it is applied or reverted.
+        now = {s: {i for i in intact if horn.BY_ID[i].scope == s}
+               | {i + " drifted" for i in self.drifted if horn.BY_ID[i].scope == s}
+               for s in horn.STATE}
+        self.pending_user = scopes["user"] if scopes["user"] != now["user"] else None
+        if scopes["system"] != now["system"]:
+            self.run_root(["set", *(i for i in self.chosen() if i in scopes["system"])])
+        else:
+            self.finish(0, "")
+
+    def apply_user(self):
+        """Desktop settings belong to this user, so they are written here and not as root."""
+        problems = horn.change(self.pending_user, None, "user")
+        self.pending_user = None
+        return "\n".join(f"{i}: {e[0]}" for i, e in problems.items())
+
+    def set_persistent(self, check):
+        self.run_root(["persist", "on" if check.get_active() else "off"], self.persistent_done)
+
+    def persistent_done(self, code, err):
+        """Unlike finish(), this keeps switches that are not applied yet."""
+        self.idle()
+        self.count()
+        if code in (126, 127):
+            self.status.set_text("Cancelled. Nothing changed.")
+        elif code:
+            self.show_problem(err)
+
+    def run_root(self, args, done=None):
+        done = done or self.finish
+        self.set_busy(True)
+        self.status.set_text("Working…")
+        cmd = ["pkexec", *horn.self_command(), *args]
+        try:
+            proc = Gio.Subprocess.new(cmd, Gio.SubprocessFlags.STDOUT_PIPE
+                                      | Gio.SubprocessFlags.STDERR_PIPE)
+        except GLib.Error as e:
+            done(1, e.message)
+            return
+        proc.communicate_utf8_async(None, None, self.root_done, done)
+
+    def root_done(self, proc, result, done):
+        try:
+            _, _, err = proc.communicate_utf8_finish(result)
+            code = proc.get_exit_status() if proc.get_if_exited() else 1
+        except GLib.Error as e:
+            code, err = 1, e.message
+        done(code, err or "")
+
+    def idle(self):
+        self.set_busy(False)
+        with self.keep.handler_block(self.keep_handler):
+            self.keep.set_active(horn.persistent())
+
+    def show_problem(self, text):
+        Gtk.AlertDialog(message="Some changes did not apply",
+                        detail=text.strip()[:2000]).show(self)
+
+    def finish(self, code, err):
+        self.idle()
+        if code in (126, 127):  # pkexec: dismissed or not authorised; keep the user's choices
+            self.pending_user = None
+            self.count()
+            self.status.set_text("Cancelled. Nothing changed.")
+            return
+        if self.pending_user is not None:
+            try:
+                failed = self.apply_user()
+            except OSError as e:
+                failed = str(e)
+            if failed:
+                code, err = code or 2, f"{err}\n{failed}"
+        self.refresh()
+        if code:
+            self.show_problem(err)
+        elif "debounce" in self.active:
+            self.status.set_text(f"{len(self.active)} tweaks on. Log out and in once to load "
+                                 "the debounce setting.")
+
+    def set_busy(self, busy):
+        self.stack.set_sensitive(not busy)
+        self.profiles.set_sensitive(not busy)
+        self.go.set_sensitive(not busy)
+        self.keep.set_sensitive(not busy and horn.can_persist())
+
+    # ----- games and startup apps -----
+
+    def games_page(self):
+        self.no_vsync = Gtk.CheckButton(label="No vsync (lowest delay, may tear)")
+        self.pin = Gtk.CheckButton(label="Only use the fastest cores",
+                                   sensitive=horn.fast_cores() is not None)
+        cards = [label("Games started through Horn get CPU and disk priority, exact timers, a "
+                       "large shader cache and no screen blanking. It ends with the game and "
+                       "needs no password.", "soft"),
+                 box(False, 18, self.no_vsync, self.pin),
+                 self.card(box(True, 4, label("Steam", "name"),
+                               label("Paste this into a game's Properties, Launch options. It "
+                                     "follows the two boxes above.", "soft")),
+                           button("Copy", lambda: self.get_clipboard().set(
+                               shlex.join(self.game_command()) + " %command%")))]
+        for name in horn.steam_games():
+            cards.append(self.card(label(name, "name"), label("Steam", "tag", "l1", wrap=False)))
+        for app in sorted(Gio.AppInfo.get_all(), key=lambda a: a.get_display_name().lower()):
+            is_game = (isinstance(app, Gio.DesktopAppInfo) and app.should_show()
+                       and "Game" in (app.get_categories() or "").split(";"))
+            if is_game and app.get_commandline():
+                cards.append(self.card(label(app.get_display_name(), "name"),
+                                       button("Play", lambda a=app: self.play(a))))
+        return cards
+
+    def game_command(self):
+        program = ["horn"] if horn.has_tool("horn") else horn.self_command()
+        return [*program, "run", *(["--no-vsync"] if self.no_vsync.get_active() else []),
+                *(["--pin"] if self.pin.get_active() else []), "--"]
+
+    def play(self, app):
+        args = [a for a in shlex.split(app.get_commandline()) if not a.startswith("%")]
+        subprocess.Popen([*self.game_command(), *args], start_new_session=True)
+        self.status.set_text(f"Started {app.get_display_name()}")
+
+    def startup_page(self):
+        cards = [label("Programs that start when you log in. A change takes effect at the next "
+                       "login. Parts of the desktop itself are not listed.", "soft")]
+        for name, title, enabled in horn.startup_apps():
+            sw = Gtk.Switch(active=enabled)
+            sw.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            sw.connect("notify::active",
+                       lambda sw, _, name=name: self.set_startup(name, sw.get_active()))
+            cards.append(self.card(box(True, 4, label(title, "name"), label(name, "soft")), sw))
+        return cards
+
+    def set_startup(self, name, enabled):
+        try:
+            horn.set_startup(name, enabled)
+        except OSError as e:
+            self.show_problem(str(e))
+
+    # ----- click test -----
+
+    def click_page(self):
+        self.gap = label("Click here as fast as you can", "big", wrap=False,
+                         halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER, vexpand=True)
+        pad = box(True, 0, self.gap)
+        pad.set_size_request(-1, 260)
+        pad.add_css_class("pad")
+        ctl = Gtk.EventControllerLegacy()
+        ctl.connect("event", self.on_click)
+        pad.add_controller(ctl)
+        self.stats = label("No clicks yet", "name")
+        return [pad, self.stats,
+                label("The number is the time since the previous press or release. While libinput's "
+                      "debounce is on, bounces under 25 ms are filtered and rarely show up here. "
+                      "With debounce off they all arrive. If one slow click counts as two "
+                      "presses, the switch is worn: turn debounce back on.", "soft"),
+                button("Start over", self.reset_clicks)]
+
+    def on_click(self, controller, _):
+        event = controller.get_current_event()  # PyGObject passes None as the signal's event
+        kind = event.get_event_type() if event else None
+        if kind not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.BUTTON_RELEASE):
+            return False
+        now, button_no = event.get_time(), event.get_button()
+        self.presses += kind == Gdk.EventType.BUTTON_PRESS
+        if self.last_click and self.last_click[1] == button_no:
+            gap = now - self.last_click[0]
+            self.fast += gap < 25
+            self.shortest = gap if self.shortest is None else min(gap, self.shortest)
+            self.gap.set_text(f"{gap} ms")
+        self.last_click = now, button_no
+        shortest = "–" if self.shortest is None else f"{self.shortest} ms"
+        self.stats.set_text(f"Presses: {self.presses}    Shortest gap: {shortest}    "
+                            f"Under 25 ms: {self.fast}")
+        return False
+
+    def reset_clicks(self):
+        self.last_click = self.shortest = None
+        self.presses = self.fast = 0
+        self.gap.set_text("Click here as fast as you can")
+        self.stats.set_text("No clicks yet")
+
+    # ----- latency test and boot flags -----
+
+    def latency_page(self):
+        self.results = box(True, 8)
+        self.measure = button("Measure (about 3 s)", self.start_measure, "go")
+        self.measure.set_halign(Gtk.Align.START)
+        return [label("Measures how late the kernel wakes a program that asked to sleep for 1 ms. "
+                      "Run it before and after a change, a few times each. Lower is better.",
+                      "soft"), self.measure, self.results]
+
+    def start_measure(self):
+        self.measure.set_sensitive(False)
+        on = len(self.active)
+
+        def work():
+            result = horn.measure()
+            GLib.idle_add(done, result)
+
+        def done(r):
+            self.results.prepend(self.card(label(
+                f"Median {r[0]:.0f} µs    p99 {r[1]:.0f} µs    worst {r[2]:.0f} µs    "
+                f"({on} tweaks on)", "name")))
+            self.measure.set_sensitive(True)
+        threading.Thread(target=work, daemon=True).start()
+
+    # ----- before and after -----
+
+    def compare_page(self):
+        self.speed = box(True, 8)
+        self.changes = box(True, 8)
+        self.measure_buttons = [button("Measure before", lambda: self.compare("before"), "go"),
+                                button("Measure after", lambda: self.compare("after"), "go")]
+        self.show_speed(horn.load_measurements())
+        return [label("Speed", "name"),
+                label("Measure before with tweaks off, apply your tweaks, then measure after. Each "
+                      "takes about 6 seconds. Results are kept when you close Horn. This is the "
+                      "delay before a waiting program runs again, not FPS. Lower is better.",
+                      "soft"),
+                box(False, 8, *self.measure_buttons), self.speed,
+                label("Settings changed by Horn", "name", margin_top=12), self.changes]
+
+    def compare(self, which):
+        for b in self.measure_buttons:
+            b.set_sensitive(False)
+        self.status.set_text("Measuring…")
+        on = len(self.active)
+
+        def work():
+            try:
+                data, error = horn.save_measurement(which, on), None
+            except OSError as e:
+                data, error = horn.load_measurements(), str(e)
+            GLib.idle_add(done, data, error)
+
+        def done(data, error):
+            for b in self.measure_buttons:
+                b.set_sensitive(True)
+            self.show_speed(data)
+            self.count()
+            if error:
+                self.show_problem(error)
+        threading.Thread(target=work, daemon=True).start()
+
+    def show_speed(self, data):
+        clear(self.speed)
+        grid = Gtk.Grid(column_spacing=28, row_spacing=6, hexpand=True)
+        rows = [("", "Usual delay", "Worst 1 in 100", "Measured")]
+        for which in ("before", "after"):
+            m = data.get(which)
+            rows.append((which.capitalize(), *(f"{horn.middle(m[k]):.0f} µs"
+                                               for k in ("median", "p99")),
+                         f"{m['date']}, {m['tweaks']} tweaks on") if m
+                        else (which.capitalize(), "–", "–", "Not measured yet"))
+        if len(data) == 2:
+            before, after = data["before"], data["after"]
+            rows.append(("Result", *(horn.verdict(before[k], after[k]) for k in ("median", "p99")),
+                         "Same tweaks both times" if before["tweaks"] == after["tweaks"] else ""))
+        for y, row in enumerate(rows):
+            for x, text in enumerate(row):
+                strong = y and (x == 0 or row[0] == "Result")
+                grid.attach(label(text, "name" if strong else "soft", wrap=False), x, y, 1, 1)
+        self.speed.append(self.card(grid))
+
+    def show_changes(self, saved):
+        clear(self.changes)
+        unchanged = 0
+        for t in horn.TWEAKS:
+            lines = horn.value_changes(saved[t.id]) if t.id in saved else []
+            unchanged += t.id in saved and not lines
+            if not lines:
+                continue
+            grid = Gtk.Grid(column_spacing=14, row_spacing=4)
+            for y, (name, before, now, n) in enumerate(lines):
+                cells = [(name + (f"  ×{n}" if n > 1 else ""), "soft"), (before, "old"),
+                         ("→", "soft"), (now, "new")]
+                for x, (text, style) in enumerate(cells):
+                    grid.attach(label(text, style, wrap=False, tooltip_text=text,
+                                      ellipsize=Pango.EllipsizeMode.MIDDLE,
+                                      max_width_chars=56), x, y, 1, 1)
+            self.changes.append(self.card(box(True, 6, label(t.title, "name"), grid)))
+        if unchanged:
+            self.changes.append(label(f"{unchanged} more tweaks are on, but your system already "
+                                      "used those values.", "soft"))
+        if not saved:
+            self.changes.append(label("Nothing yet. Turn on some tweaks and press Apply.", "soft"))
+
+    def flag_page(self):
+        try:
+            with open("/proc/cmdline") as f:
+                current = f.read().split()
+        except OSError:
+            current = []
+        cards = [label("These only work from the kernel command line. Horn does not edit your "
+                       "bootloader: copy the ones you want and add them yourself.", "soft")]
+        for flag, info in horn.BOOT_FLAGS:
+            side = (label("Active", "tag", "l1", wrap=False) if flag in current
+                    else button("Copy", lambda f=flag: self.get_clipboard().set(f)))
+            cards.append(self.card(box(True, 4, label(flag, "name", selectable=True),
+                                       label(info, "soft")), side))
+        return cards
+
+
+def run():
+    app = Gtk.Application(application_id="local.horn.Horn")
+
+    def activate(app):
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 600)
+        Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        (app.get_active_window() or Window(app)).present()
+    app.connect("activate", activate)
+    return app.run([])

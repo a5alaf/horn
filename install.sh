@@ -1,0 +1,44 @@
+#!/bin/sh
+# ./install.sh              install to /usr/local
+# ./install.sh --uninstall  revert every system tweak and remove Horn
+# Package builds set DESTDIR and PREFIX: then files are only copied.
+set -eu
+cd "$(dirname "$0")"
+DESTDIR=${DESTDIR:-}
+PREFIX=${PREFIX:-/usr/local}
+if [ -z "$DESTDIR" ] && [ "$(id -u)" != 0 ]; then
+    exec sudo PREFIX="$PREFIX" ./install.sh "$@"
+fi
+ROOT=$DESTDIR$PREFIX
+ID=local.horn.Horn
+if [ "$PREFIX" = /usr ]; then UNITS=$DESTDIR/usr/lib/systemd/system
+else UNITS=$DESTDIR/etc/systemd/system; fi
+
+if [ "${1:-}" = --uninstall ]; then
+    # set -e: if a revert fails, stop here and keep the saved originals.
+    [ ! -e "$ROOT/bin/horn" ] || "$ROOT/bin/horn" reset
+    systemctl disable horn.service 2>/dev/null || true
+    rm -rf "$ROOT/lib/horn" "$ROOT/share/licenses/horn" "$ROOT/share/doc/horn" /var/lib/horn
+    rm -f "$ROOT/bin/horn" "$ROOT/share/applications/$ID.desktop" \
+        "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg" "$UNITS/horn.service"
+    systemctl daemon-reload
+    echo "Horn removed and system tweaks reverted."
+    exit 0
+fi
+
+install -Dm755 horn.py "$ROOT/lib/horn/horn.py"
+install -Dm644 horn_gui.py "$ROOT/lib/horn/horn_gui.py"
+install -Dm644 bug.png "$ROOT/lib/horn/bug.png"
+install -Dm644 LICENSE "$ROOT/share/licenses/horn/LICENSE"
+install -Dm644 README.md "$ROOT/share/doc/horn/README.md"
+install -Dm644 packaging/$ID.desktop "$ROOT/share/applications/$ID.desktop"
+install -Dm644 packaging/$ID.svg "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg"
+install -d "$ROOT/bin" "$UNITS"
+ln -sf ../lib/horn/horn.py "$ROOT/bin/horn"
+sed "s|@PREFIX@|$PREFIX|" packaging/horn.service > "$UNITS/horn.service"
+chmod 644 "$UNITS/horn.service"
+
+if [ -z "$DESTDIR" ]; then
+    systemctl daemon-reload
+    echo "Installed. Nothing has been changed yet. Start it with: horn"
+fi
