@@ -13,6 +13,18 @@ Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
 ![Horn's Battery page](docs/screenshot.png)
 
+## Suggestions
+
+Have an idea for Horn? Please [raise an issue](https://github.com/a5alaf/horn/issues/new). For suggestions and bugs, an
+issue is better than an email: everyone can see it, add to it and follow the progress.
+
+If you cannot use GitHub, email [ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
+
+## Donate
+
+Horn is free and stays free. If you want to support it, Binance or Visa gift cards work. Email them to
+[ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
+
 ## Install
 
 Download a package from [Releases](https://github.com/a5alaf/horn/releases).
@@ -265,18 +277,6 @@ from using it. It is provided as is, without warranty; see the [license](LICENSE
 - how you installed Horn
 - the tweak or page involved, what you expected and what happened
 - the text from the **Copy details** button (or `horn report`): your hardware, tweaks and errors, without personal data
-
-## Suggestions
-
-Have an idea for Horn? Please [raise an issue](https://github.com/a5alaf/horn/issues/new). For suggestions and bugs, an
-issue is better than an email: everyone can see it, add to it and follow the progress.
-
-If you cannot use GitHub, email [ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
-
-## Donate
-
-Horn is free and stays free. If you want to support it, Binance or Visa gift cards work. Email them to
-[ska.likhalaf@proton.me](mailto:ska.likhalaf@proton.me).
 
 ## Build and test
 
