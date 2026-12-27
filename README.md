@@ -2,6 +2,10 @@
 
 # Horn
 
+![Stress test with Horn off and on. Ping while uploading: 243 ms to 22 ms. Upload over a bad line: 4.4 to 171 Mbit/s. Very fast double clicks that count: 0 to 30 of 30. Four disk, memory and processor tests show no clear difference.](docs/stress-test.png)
+
+*Measured in a virtual machine with simulated internet lines. Your results depend on your PC and your connection.*
+
 A free performance tuner for Linux: kernel, CPU, memory, storage, GPU, network and input.
 Every change can be undone. No account, no ads, no telemetry, no paid tier.
 
@@ -15,13 +19,13 @@ Download a package from [Releases](https://github.com/a5alaf/horn/releases).
 
 | System | Command |
 |---|---|
-| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.6-1-x86_64.pkg.tar.zst` |
-| Debian, Ubuntu, Mint | `sudo apt install ./horn_1.0.6_amd64.deb` |
-| Fedora | `sudo dnf install ./horn-1.0.6-1.x86_64.rpm` |
-| openSUSE | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.6-1.x86_64.rpm` |
-| Any, no install | `chmod +x Horn-1.0.6-x86_64.AppImage`, then run it |
-| Any, with install | unpack `horn-1.0.6-x86_64.tar.gz`, then `./install.sh` |
-| Any, from source | unpack `horn-1.0.6.tar.gz`, then `./install.sh` |
+| Arch, CachyOS, Manjaro | `sudo pacman -U horn-1.0.7-1-x86_64.pkg.tar.zst` |
+| Debian, Ubuntu, Mint | `sudo apt install ./horn_1.0.7_amd64.deb` |
+| Fedora | `sudo dnf install ./horn-1.0.7-1.x86_64.rpm` |
+| openSUSE | `sudo zypper install --allow-unsigned-rpm ./horn-1.0.7-1.x86_64.rpm` |
+| Any, no install | `chmod +x Horn-1.0.7-x86_64.AppImage`, then run it |
+| Any, with install | unpack `horn-1.0.7-x86_64.tar.gz`, then `./install.sh` |
+| Any, from source | unpack `horn-1.0.7.tar.gz`, then `./install.sh` |
 
 Horn is compiled to native code and brings its own Python, GTK, fonts and C library. Nothing has to be installed first,
 and old systems work too. These things still come from your system:
@@ -48,6 +52,9 @@ your original settings back.
 - **Server**: for AI models, game servers and other programs that run around the clock.
 - **Battery**: for the longest time on one charge. The laptop gets slower.
 
+**Export** saves your switches and automatic profiles to a file, and **Import** loads them on another PC or after a new
+installation. Tweaks that do not fit the PC are left out.
+
 The same from a terminal:
 
 ```
@@ -60,11 +67,32 @@ sudo horn reset; horn reset  revert everything
 sudo horn persist on         apply again at every boot
 horn measure                 measure wake-up latency
 sudo horn compare            measure the speed with your tweaks off and on
+horn fps --off A.csv --on B.csv    compare MangoHud recordings, several files for each if you like
+sudo horn auto --battery battery --game gaming    switch profiles by itself
+horn export > horn.json      save your settings
+sudo horn import horn.json; horn import horn.json    use exactly these settings
+horn report                  what a bug report needs, without personal data
 ```
 
 Horn saves each original value before it changes anything: `/var/lib/horn/state.json` for the system,
 `~/.local/state/horn/state.json` for the desktop. Without "Keep after reboot", kernel settings go back by
 themselves at the next boot. Services, policy files, desktop settings and the debounce rule stay until you revert them.
+
+### Automatic profiles
+
+The **Automatic** page adds a profile to your own switches for as long as something is true: on battery, plugged in, or while
+a game runs that was started through Horn. After that it goes off again. Your own switches stay as they are. The ones that want
+the opposite pause for that time. A game wins over the battery setting.
+
+- Only settings that work at once are switched. Services, privacy files, the mouse debounce and the charge limit stay as
+  you set them.
+- TLP, TuneD, auto-cpufreq and System76 Power already switch settings when you plug in or unplug. While one of them runs,
+  Horn only offers the game setting, because both together would undo each other. TLP counts as running until you remove
+  it or put `TLP_ENABLE=0` in `/etc/tlp.conf`.
+- With power-profiles-daemon, Horn leaves the processor speed and the screen to your desktop, and switches the rest.
+- It needs an installed package and systemd. The service `horn-auto.service` runs as root. Your programs can only tell it that
+  a game runs: which tweaks that turns on is fixed when you press Save, and only your own account counts.
+- Games from a Flatpak or Snap launcher cannot reach it.
 
 ### Games
 
@@ -83,7 +111,7 @@ back. Close the launcher first, or it overwrites the change. Horn keeps a copy o
 horn run -- %command%
 ```
 
-Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only), `--any-card` and `--pause NAME`, which freezes one of
+Options go before the `--`: `--no-vsync`, `--pin` (fastest cores only), `--any-card`, `--log-fps` and `--pause NAME`, which freezes one of
 your programs until the game ends.
 
 ### Install apps
@@ -101,8 +129,9 @@ The **Battery** page is for laptops. The **Battery** profile turns on most of it
 idle devices that save energy, and fewer disk writes. Three tweaks stay off, because they have a clear downside: no turbo
 boost, sleeping PCIe links, and **Stop charging at 80%**, which protects the battery over the years but shortens each charge.
 
-Many battery tweaks are the opposite of a speed tweak. Turning one on turns the other off. They also stay on while the
-laptop is plugged in: Horn does not switch by itself. TLP and power-profiles-daemon do, and may overwrite some of these.
+Many battery tweaks are the opposite of a speed tweak. Turning one on turns the other off. Tweaks you switch on here also
+stay on while the laptop is plugged in. To have them only on battery, use the Automatic page instead. TLP and
+power-profiles-daemon may overwrite some of them.
 
 ### Servers: AI models and game hosting
 
@@ -176,6 +205,12 @@ switches your tweaks off and on 7 times and shows the difference in percent for
 It uses the best run of each side. Differences under 10% can be chance. Services, files and
 desktop settings stay on during the test. It does not measure FPS or the network. In a terminal: `sudo horn compare`.
 
+For FPS, Horn reads recordings of [MangoHud](https://github.com/flightlessmango/MangoHud). Install it, tick **Record FPS** on
+the Games page and start the game through Horn. Left Shift+F2 starts and stops a recording. Play the same scene for a
+minute, 2 or 3 times with your tweaks off and as often with them on, then choose the files. One recording of each proves
+little, because the same settings can differ a lot from run to run. Horn shows the average FPS and the 1% low, which is
+the FPS in the slowest moments. Turn vsync and FPS limits off for this. A launcher from Flatpak cannot record this way.
+
 ### Mouse debounce
 
 libinput filters button events that arrive within 25 ms of the last one. That can swallow very fast clicks even
@@ -196,6 +231,7 @@ It cannot bypass filtering inside the mouse. If one slow click starts to count a
 | NVIDIA | The NVIDIA tweaks above, shorter frame queue in `horn run` |
 | Presentation delay | `horn run --no-vsync` |
 | Storage and memory | the Storage and Memory pages |
+| Tweaks only while playing | the Automatic page |
 | Background activity | the Background page and Startup apps |
 | Ads and tracking | the Privacy page |
 | Game priority | the Games page, LAVD gaming scheduler |
@@ -226,10 +262,9 @@ from using it. It is provided as is, without warranty; see the [license](LICENSE
 <a href="https://github.com/a5alaf/horn/issues/new"><img src="bug.png" width="32" alt="Green bug"></a>
 **[Report Bugs](https://github.com/a5alaf/horn/issues/new)**: if something is broken, crashes or acts strangely, report it here. Include:
 
-- your distribution, kernel version (`uname -r`) and desktop
-- how you installed Horn, and its version (`horn --version`)
+- how you installed Horn
 - the tweak or page involved, what you expected and what happened
-- the output of `horn list` and any error message
+- the text from the **Copy details** button (or `horn report`): your hardware, tweaks and errors, without personal data
 
 ## Suggestions
 

@@ -23,6 +23,7 @@ DESTDIR=%{buildroot} PREFIX=/usr ./install.sh
 
 %post
 systemctl daemon-reload 2>/dev/null || :
+systemctl try-restart horn-auto.service 2>/dev/null || :
 
 %preun
 if [ "$1" = 0 ]; then
@@ -34,6 +35,7 @@ fi
 /usr/bin/horn
 /usr/lib/horn
 /usr/lib/systemd/system/horn.service
+/usr/lib/systemd/system/horn-auto.service
 /usr/share/applications/local.horn.Horn.desktop
 /usr/share/icons/hicolor/scalable/apps/local.horn.Horn.svg
 /usr/share/licenses/horn

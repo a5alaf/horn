@@ -1,0 +1,18 @@
+[Unit]
+Description=Switch Horn profiles for the power source and for games
+After=horn.service multi-user.target systemd-sysctl.service
+
+[Service]
+ExecStart=@PREFIX@/bin/horn watch
+Restart=on-failure
+RuntimeDirectory=horn
+# It only writes kernel settings and its own state.
+ProtectSystem=strict
+ReadWritePaths=/var/lib/horn
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET
+
+[Install]
+WantedBy=multi-user.target

@@ -40,7 +40,7 @@ fi
 
 echo "== standalone tar.gz"
 cp install.sh LICENSE README.md "$APP"
-cp packaging/local.horn.Horn.{desktop,svg} packaging/horn.service "$APP/packaging"
+cp packaging/local.horn.Horn.{desktop,svg} packaging/horn{,-auto}.service "$APP/packaging"
 STANDALONE=$SRC/dist/horn-$VERSION-x86_64.tar.gz
 tar czf "$STANDALONE" --owner=0 --group=0 -C "$WORK" "horn-$VERSION-x86_64"
 
@@ -67,7 +67,7 @@ Description: Free, reversible Linux performance tuner
  Horn changes kernel, CPU, memory, storage, network and input settings for
  speed and low latency, and can put every original value back.
 EOF
-printf '#!/bin/sh\nsystemctl daemon-reload 2>/dev/null || true\n' > "$WORK/control/postinst"
+printf '#!/bin/sh\nsystemctl daemon-reload 2>/dev/null || true\nsystemctl try-restart horn-auto.service 2>/dev/null || true\n' > "$WORK/control/postinst"
 { printf '#!/bin/sh\nif [ "$1" = remove ]; then\n'; cat packaging/preremove.sh; echo fi; } \
     > "$WORK/control/prerm"
 chmod 755 "$WORK/control/postinst" "$WORK/control/prerm"
@@ -119,7 +119,8 @@ if command -v makepkg >/dev/null; then
     cp "$STANDALONE" "$WORK/arch"
     SUM=$(sha256sum "$STANDALONE" | cut -d' ' -f1)
     sed -e "s/@VERSION@/$VERSION/" -e "s/@SHA256@/$SUM/" packaging/PKGBUILD > "$WORK/arch/PKGBUILD"
-    { echo 'pre_remove() {'; cat packaging/preremove.sh; echo '}'; } > "$WORK/arch/horn.install"
+    { echo 'pre_remove() {'; cat packaging/preremove.sh; echo '}'
+      echo 'post_upgrade() { systemctl try-restart horn-auto.service 2>/dev/null || true; }'; } > "$WORK/arch/horn.install"
     # Plain .pkg.tar.zst, whatever the builder's own makepkg.conf says.
     (cd "$WORK/arch" && PKGDEST=$WORK/arch PKGEXT=.pkg.tar.zst makepkg -f --nodeps --noconfirm >makepkg.log 2>&1 \
         || { cat makepkg.log; exit 1; })

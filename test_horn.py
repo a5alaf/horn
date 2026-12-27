@@ -49,6 +49,15 @@ class HornTest(unittest.TestCase):
     def get(self, path):
         return Path(horn.ROOT + path).read_text()
 
+    def test_virtual_disk_is_not_taken_for_a_hard_disk(self):
+        for disk, rotational in (("vda", "1"), ("sda", "1"), ("sdb", "0")):
+            self.put(f"/sys/block/{disk}/device/x", "")
+            self.put(f"/sys/block/{disk}/queue/rotational", rotational)
+            self.put(f"/sys/block/{disk}/queue/scheduler", "[kyber] none mq-deadline bfq")
+        horn.change(["io-scheduler"], None)
+        self.assertEqual([self.get(f"/sys/block/{d}/queue/scheduler") for d in ("vda", "sda", "sdb")],
+                         ["none", "bfq", "mq-deadline"])
+
     def test_every_supported_tweak_applies_and_reverts(self):
         ids = [t.id for t in horn.TWEAKS if t.id != "writeback" and horn.targets(t)]
         self.assertIn("cpu-performance", ids)
@@ -748,6 +757,174 @@ class HornTest(unittest.TestCase):
         self.assertEqual(horn.change(["bat-charge"]), {})
         self.assertEqual(horn.change([], None), {})
         self.assertEqual(self.get(end), "100")
+
+    SWAP, GOVERNOR = "/proc/sys/vm/swappiness", CPU0 + "scaling_governor"
+
+    def test_automatic_tweaks_leave_the_users_choice_alone(self):
+        horn.change(["swap"])
+        horn.change(auto=[["cpu-performance"], []])
+        self.assertEqual(self.get(self.GOVERNOR), "performance")
+        self.assertEqual(horn.load()["wanted"], ["swap"])
+        horn.change(auto=[[], []])
+        self.assertEqual(self.get(self.GOVERNOR), "powersave")
+        self.assertEqual(self.get(self.SWAP), "150")
+
+    def test_automatic_tweaks_pause_their_rivals(self):
+        self.put("/sys/class/power_supply/BAT0/type", "Battery")
+        self.put(CPU0 + "scaling_driver", "intel_pstate")
+        horn.change(["cpu-performance"])
+        horn.change(auto=[["bat-cpu"], []])
+        self.assertEqual(self.get(self.GOVERNOR), "powersave")
+        self.assertEqual(set(horn.load()["saved"]), {"bat-cpu"})
+        self.assertEqual(horn.status_of(horn.BY_ID["cpu-performance"], {"system": horn.load()}), "paused")
+        # A game wins over the battery, and brings the user's own switch back.
+        horn.change(auto=[["bat-cpu"], ["cpu-performance"]])
+        self.assertEqual(self.get(self.GOVERNOR), "performance")
+        horn.change(auto=[])
+        self.assertEqual(self.get(self.GOVERNOR), "performance")
+        horn.change([], None)
+        self.assertEqual(self.get(self.GOVERNOR), "powersave")
+
+    def test_reset_and_off_while_automatic_tweaks_are_on(self):
+        horn.change(["swap"], auto=[["swap"], []])
+        horn.change(off=["swap"])
+        self.assertEqual(self.get(self.SWAP), "150")  # still wanted by the profile
+        horn.change([], None)
+        horn.change(auto=[])
+        self.assertEqual((self.get(self.SWAP), horn.load()["saved"]), ("60", {}))
+
+    def test_automatic_tweaks_end_at_a_restart(self):
+        horn.change(["swap"], auto=[["cpu-performance"], []])
+        self.put("/proc/sys/kernel/random/boot_id", "boot-2")
+        self.assertEqual(horn.effective(horn.load()), {"swap"})
+
+    def test_only_quick_tweaks_switch_by_themselves(self):
+        self.put("/sys/class/power_supply/BAT0/charge_control_end_threshold", "100")
+        ids = {i for p in horn.PROFILES for i in horn.layer(p)}
+        self.assertIn("swap", ids)
+        self.assertEqual(ids & {"debounce", "bat-charge", "srv-awake", "srv-memlock"}, set())
+        self.assertEqual(horn.layer(None), [])
+
+    def test_power_source(self):
+        base = "/sys/class/power_supply/"
+        self.assertTrue(horn.plugged_in())  # a desktop PC
+        self.put(base + "BAT0/type", "Battery")
+        self.put(base + "BAT0/status", "Discharging")
+        self.put(base + "mouse/type", "Battery")
+        self.put(base + "mouse/status", "Discharging")
+        self.put(base + "mouse/scope", "Device")
+        self.assertFalse(horn.plugged_in())
+        self.put(base + "AC/type", "Mains")
+        self.put(base + "AC/online", "0")
+        self.assertFalse(horn.plugged_in())
+        self.put(base + "AC/online", "1")
+        self.assertTrue(horn.plugged_in())
+
+    def supply(self, name, **files):
+        for file, text in files.items():
+            self.put(f"/sys/class/power_supply/{name}/{file}", text)
+
+    def test_desktop_with_a_usb_c_port_is_plugged_in(self):
+        self.supply("ucsi1", type="USB", online="0")
+        self.assertTrue(horn.plugged_in())
+
+    def test_charging_over_usb_c(self):
+        self.supply("BAT0", type="Battery", status="Charging")
+        self.supply("AC", type="Mains", online="0")
+        self.supply("ucsi1", type="USB", online="1")
+        self.assertTrue(horn.plugged_in())
+
+    def test_automatic_tweaks_after_a_restart_without_keep(self):
+        self.supply("BAT0", type="Battery")
+        self.put(CPU0 + "scaling_driver", "intel_pstate")
+        horn.change(["swap", "cpu-performance"])
+        self.put("/proc/sys/kernel/random/boot_id", "boot-2")
+        self.put(self.GOVERNOR, "powersave")
+        self.put(self.SWAP, "60")
+        horn.change(auto=[["bat-cpu"], []])
+        horn.change(auto=[[], []])
+        self.assertEqual(self.get(self.GOVERNOR), "powersave")  # it was off, so it does not come back by itself
+        horn.change(auto=[[], ["swap"]])
+        self.assertEqual(self.get(self.SWAP), "150")  # chosen by the user too, but the game needs it on now
+
+    def test_turning_on_a_paused_tweak(self):
+        self.supply("BAT0", type="Battery")
+        self.put(CPU0 + "scaling_driver", "intel_pstate")
+        horn.change(auto=[["bat-cpu"], []])
+        horn.change(["cpu-performance"])
+        self.assertEqual((self.get(self.GOVERNOR), horn.load()["paused"]), ("powersave", ["cpu-performance"]))
+        horn.change(auto=[[], []])
+        self.assertEqual((self.get(self.GOVERNOR), horn.load()["paused"]), ("performance", []))
+
+    def test_problems_stay_in_the_report_after_a_switch(self):
+        with mock.patch.object(horn, "write", lambda *a: None):
+            horn.change(["swap"])
+        horn.change(auto=[[], []])
+        self.assertIn("swap", horn.load()["problems"])
+        horn.change(["swap"])
+        self.assertEqual(horn.load()["problems"], {})
+
+    def test_other_programs_values_stay_after_a_game(self):
+        energy = CPU0 + "energy_performance_preference"
+        horn.change(auto=[[], ["cpu-performance", "swap"]])
+        self.put(energy, "power")  # unplugged during the game, and TLP wrote its battery value
+        horn.change(auto=[[], ["cpu-performance", "swap"]])  # the service notices the charger
+        horn.change(auto=[[], []])
+        self.assertEqual((self.get(energy), self.get(self.GOVERNOR), self.get(self.SWAP)), ("power", "powersave", "60"))
+
+    def test_power_layer_makes_room_for_other_programs(self):
+        with mock.patch.object(horn, "has_tool", lambda name: name == "tlp"):
+            self.assertEqual(horn.power_layer("gaming"), [])
+            self.put("/etc/tlp.conf", "#TLP_ENABLE=1\nTLP_ENABLE=0\n")
+            self.assertIn("cpu-performance", horn.power_layer("gaming"))
+        with mock.patch.object(horn, "is_active", lambda unit: unit.startswith("power-profiles")), \
+             mock.patch.object(horn, "has_tool", lambda name: False):
+            self.assertNotIn("cpu-performance", horn.power_layer("gaming"))
+            self.assertIn("swap", horn.power_layer("gaming"))
+
+    def test_exported_settings_come_back(self):
+        horn.change(["swap", "cpu-performance"])
+        ids, auto, unknown = horn.import_settings(horn.export_settings())
+        self.assertEqual((set(ids), any(auto.values()), unknown), ({"swap", "cpu-performance"}, False, []))
+        ids, auto, unknown = horn.import_settings(
+            '{"tweaks": ["swap", "rm -rf /"], "auto": {"game": "gaming", "battery": "evil"}}')
+        self.assertEqual((ids, auto["game"], auto["battery"], unknown), (["swap"], "gaming", None, ["rm -rf /", "evil"]))
+        for bad in ("", "[]", "{}", "5", '{"tweaks": 1}', '{"tweaks": "swap"}', '{"tweaks": [{}]}',
+                    '{"tweaks": [], "auto": 3}', '{"tweaks": [], "auto": {"game": []}}', '{"tweaks": [], "auto": {"game": [1]}}'):
+            with self.assertRaises(ValueError, msg=bad):
+                horn.import_settings(bad)
+
+    def log(self, name, fps, head="os,cpu\nArch,Ryzen\n"):
+        self.put("/" + name, head + "fps,frametime,cpu_load\n" + "".join(f"{f},{1000 / f},5\n" for f in fps) + "60,1")
+        return horn.ROOT + "/" + name
+
+    def test_fps_logs(self):
+        # 99 fast frames and 1 slow one, over and over. A plain mean of the FPS values would hide the slow ones.
+        off = self.log("game_2026-12-27_10-00-00.csv", ([100] * 98 + [20] * 2) * 40)
+        on = self.log("game_2026-12-27_10-05-00.csv", ([100] * 98 + [50] * 2) * 40, "v1\n0.8\n---\nos\nArch\n---\n")
+        average, low = horn.compare_fps([off], [on])
+        self.assertAlmostEqual(average[1], 100 / 1.08, 1)
+        self.assertAlmostEqual(low[1], 20, 1)
+        self.assertAlmostEqual(low[3], 150, 0)
+        self.assertEqual(len(horn.fps_warnings([off], [on])), 1)  # one recording of each
+        self.assertEqual(horn.fps_warnings([off, off], [on, on]), [])
+        self.assertEqual(len(horn.fps_warnings([off, on], [off, on])), 1)
+        other = self.log("other_2026-12-27_10-05-00.csv", [60] * 200)
+        self.assertEqual(len(horn.fps_warnings([off], [other])), 3)
+        self.put("/x.csv", "hello\n")
+        for bad in (horn.ROOT + "/x.csv", self.log("short.csv", [60] * 5), self.log("zero.csv", [60] * 5)):
+            with self.assertRaises(ValueError):
+                horn.read_fps([bad])
+
+    def test_report_has_no_personal_data(self):
+        state = horn.load("user")
+        state["problems"] = {"swap": [f"{Path.home()}/x: aa:bb:cc:dd:ee:ff enx001122334455 on my-pc"]}
+        horn.store(state)
+        names = mock.Mock(release="7.1", machine="x86_64", nodename="my-pc")
+        with mock.patch.object(horn.os, "uname", lambda: names), mock.patch.object(horn, "is_active", lambda u: False):
+            text = horn.report()
+        self.assertIn("swap: ~/x: [address] [address] on [name]", text)
+        self.assertNotIn(str(Path.home()), text)
 
 
 if __name__ == "__main__":

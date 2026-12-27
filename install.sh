@@ -17,10 +17,10 @@ else UNITS=$DESTDIR/etc/systemd/system; fi
 if [ "${1:-}" = --uninstall ]; then
     # set -e: if a revert fails, stop here and keep the saved originals.
     [ ! -e "$ROOT/bin/horn" ] || "$ROOT/bin/horn" reset
-    systemctl disable horn.service 2>/dev/null || true
+    systemctl disable --now horn.service horn-auto.service 2>/dev/null || true
     rm -rf "$ROOT/lib/horn" "$ROOT/share/licenses/horn" "$ROOT/share/doc/horn" /var/lib/horn
     rm -f "$ROOT/bin/horn" "$ROOT/share/applications/$ID.desktop" \
-        "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg" "$UNITS/horn.service"
+        "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg" "$UNITS/horn.service" "$UNITS/horn-auto.service"
     systemctl daemon-reload || true  # no systemd: only the boot service is missing
     echo "Horn removed and system tweaks reverted."
     exit 0
@@ -43,10 +43,13 @@ install -Dm644 packaging/$ID.desktop "$ROOT/share/applications/$ID.desktop"
 install -Dm644 packaging/$ID.svg "$ROOT/share/icons/hicolor/scalable/apps/$ID.svg"
 install -d "$ROOT/bin" "$UNITS"
 ln -sf "../lib/horn/$START" "$ROOT/bin/horn"
-sed "s|@PREFIX@|$PREFIX|" packaging/horn.service > "$UNITS/horn.service"
-chmod 644 "$UNITS/horn.service"
+for unit in horn horn-auto; do
+    sed "s|@PREFIX@|$PREFIX|" packaging/$unit.service > "$UNITS/$unit.service"
+    chmod 644 "$UNITS/$unit.service"
+done
 
 if [ -z "$DESTDIR" ]; then
     systemctl daemon-reload || true  # no systemd: only the boot service is missing
+    systemctl try-restart horn-auto.service 2>/dev/null || true
     echo "Installed. Nothing has been changed yet. Start it with: horn"
 fi

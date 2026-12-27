@@ -93,6 +93,7 @@ class Window(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Horn", default_width=1000, default_height=820)
         self.switches, self.notes = {}, {}
         self.supported = {t.id for t in horn.TWEAKS if horn.targets(t)}
+        self.paused, self.auto_on = set(), set()
         self.pending_user = None
         self.last_click = None
         self.presses, self.fast, self.shortest = 0, 0, None
@@ -104,6 +105,7 @@ class Window(Gtk.ApplicationWindow):
                          self.stack.set_visible_child_name(row.page))
         for group in dict.fromkeys(t.group for t in horn.TWEAKS):
             self.add_page(group, [self.tweak_card(t) for t in horn.TWEAKS if t.group == group])
+        self.add_page("Automatic", self.auto_page())
         self.add_page("Games", self.games_page())
         self.add_page("Install apps", self.apps_page())
         self.add_page("Startup apps", self.startup_page())
@@ -120,6 +122,7 @@ class Window(Gtk.ApplicationWindow):
         battery.get_prev_sibling().set_tooltip_text(
             "For AI models, game servers and other programs that run around the clock")
         head.pack_start(self.profiles)
+        head.pack_end(box(False, 6, button("Export", self.export), button("Import", self.import_)))
         self.set_titlebar(head)
 
         self.status = label("", "soft", hexpand=True)
@@ -162,10 +165,16 @@ class Window(Gtk.ApplicationWindow):
                      if horn.has_tool("xdg-open")
                      else Gtk.UriLauncher(uri=horn.BUGS_URL).launch(self))
         hint = label("Found a bug?\nReport it here on GitHub.", "hint", wrap=False, margin_start=12)
-        out = box(True, 4, link, hint)
+        copy = button("Copy details", self.copy_report)
+        copy.set_tooltip_text("Copies your Horn version, hardware and tweaks. Paste them into the report")
+        out = box(True, 4, link, hint, copy)
         for side in ("top", "bottom", "start", "end"):
             getattr(out, f"set_margin_{side}")(10)
         return out
+
+    def copy_report(self):
+        self.get_clipboard().set(horn.report())
+        self.status.set_text("Copied. Press Report Bugs and paste it there. It has no personal data.")
 
     def add_page(self, title, cards):
         page = box(True, 10, label(title, "heading"), *cards)
@@ -216,18 +225,24 @@ class Window(Gtk.ApplicationWindow):
     def refresh(self):
         saved = {i: old for scope in horn.STATE for i, old in horn.load(scope)["saved"].items()
                  if i in horn.BY_ID}
-        self.active = set(saved)
+        state = horn.load()
+        # The switches show what the user chose, not what horn-auto.service adds or pauses for now.
+        self.paused = set(state.get("paused", []))
+        self.auto_on = {i for layer in state.get("auto", []) for i in layer} - set(state["wanted"])
+        self.active = set(saved) - self.auto_on | self.paused
         # Chosen, but the kernel forgot them at the restart. They stay switched on here, so Apply
         # brings them back and does not forget them.
         self.lost = {i for scope in horn.STATE for i in horn.load(scope)["wanted"]
                      if i in self.supported} - self.active
-        self.drifted = {i for i in self.active if horn.drifted(horn.BY_ID[i])}
+        self.drifted = {i for i in self.active - self.paused if horn.drifted(horn.BY_ID[i])}
         for i, sw in self.switches.items():
             t = horn.BY_ID[i]
             sw.set_active(i in self.active or i in self.lost)
             sw.set_sensitive(i in self.supported or i in self.active)
             self.notes[i].set_text(
                 "Not available on this machine" if i not in self.supported
+                else "Paused, because Horn switched to another profile by itself" if i in self.paused
+                else "On for now, because Horn switched it on by itself" if i in self.auto_on
                 else "On, but the system uses another value now. Press Apply to set it again."
                 if i in self.drifted
                 else "Went off at the restart. Press Apply to turn it on again." if i in self.lost
@@ -241,8 +256,9 @@ class Window(Gtk.ApplicationWindow):
             return
         chosen = set(self.chosen())
         n = len((chosen ^ self.active) | self.drifted | self.lost)
+        self.changed = n > 0
         self.go.set_sensitive(n > 0)
-        self.undo.set_sensitive(bool(self.active | self.lost))
+        self.undo.set_sensitive(bool(self.active | self.lost | self.auto_on) or any(horn.load_auto().values()))
         if self.lost and chosen == self.active | self.lost:
             self.status.set_text(f"{len(self.lost)} tweak{'s' * (len(self.lost) != 1)} went off at the "
                                  "restart. Press Apply to turn them on again.")
@@ -265,7 +281,12 @@ class Window(Gtk.ApplicationWindow):
 
     def revert_all(self):
         self.pick(None)
-        self.apply()
+        if self.auto_on or any(horn.load_auto().values()):
+            self.pending_user = set() if any(horn.BY_ID[i].scope == "user" for i in self.active) else None
+            self.show_auto(dict.fromkeys(self.auto))
+            self.run_root(["reset"])  # also stops the switching
+        else:
+            self.apply()
 
     def apply_user(self):
         """Desktop settings belong to this user, so they are written here and not as root."""
@@ -319,7 +340,10 @@ class Window(Gtk.ApplicationWindow):
         self.idle()
         if code in (126, 127):  # pkexec: dismissed or not authorised; keep the user's choices
             self.pending_user = None
-            self.count() if self.chosen() else self.refresh()  # after Revert all, show what is on
+            if not self.chosen():  # after Revert all, show what is on
+                self.refresh()
+                self.show_auto(horn.load_auto())
+            self.count()
             self.status.set_text("Cancelled. Nothing changed.")
             return
         if self.pending_user is not None:
@@ -343,12 +367,120 @@ class Window(Gtk.ApplicationWindow):
         self.undo.set_sensitive(not busy)
         self.keep.set_sensitive(not busy and horn.can_persist())
 
+    # ----- switching by itself, sharing settings -----
+
+    def auto_page(self):
+        manager = horn.power_manager()
+        ready = horn.can_persist(horn.AUTO_UNIT) and horn.has_tool("systemctl")
+        cards = [label("Horn can add a profile to your own switches for as long as something is true, and take it "
+                       "away again after that. Your own switches stay as they are: the ones that want the "
+                       "opposite only pause. A small service does this in the background, so it asks for your "
+                       "password once, when you press Save.", "soft")]
+        if not ready:
+            cards.append(label("Install a Horn package first. The AppImage cannot do this.", "old"))
+        elif manager:
+            cards.append(label(f"{manager} is running and already switches settings when you plug in or unplug. Both "
+                               f"together would undo each other, so only the game setting works here.", "old"))
+        self.auto, names = {}, ["Only my own switches", *(n.capitalize() for n in horn.PROFILES)]
+        for key, title, info in (
+                ("battery", "On battery", "Usually Battery."),
+                ("plugged", "Plugged in", "Usually only your own switches."),
+                ("game", "While a game runs", "For games started through Horn, see the Games page. Hot and power-hungry "
+                 "tweaks are only on while you play. This wins over the battery setting.")):
+            drop = Gtk.DropDown.new_from_strings(names)
+            drop.update_property([Gtk.AccessibleProperty.LABEL], [title])
+            drop.set_sensitive(ready and (key == "game" or not manager and bool(
+                horn.paths("/sys/class/power_supply/BAT*"))))
+            self.auto[key] = drop
+            cards.append(self.card(box(True, 4, label(title, "name"), label(info, "soft")), drop))
+        self.show_auto(horn.load_auto())
+        save = button("Save", self.save_auto, "go")
+        save.set_halign(Gtk.Align.START)
+        save.set_sensitive(ready)
+        return [*cards, save,
+                label("Only settings that work at once are switched. Services, privacy files, the mouse debounce and "
+                      "the charge limit stay the way you set them. If your desktop has its own power profiles, Horn "
+                      "leaves the processor speed to them.", "soft")]
+
+    def show_auto(self, config):
+        for key, drop in self.auto.items():
+            drop.set_selected([None, *horn.PROFILES].index(config[key]))
+
+    def save_auto(self):
+        args = ["auto"]
+        for key, drop in self.auto.items():
+            profile = [None, *horn.PROFILES][drop.get_selected()] if drop.get_sensitive() else None
+            args += [f"--{key}", profile or "none"]
+        self.run_root(args, self.auto_saved)
+
+    def auto_saved(self, code, err):
+        self.idle()
+        self.count()
+        if code in (126, 127):
+            self.status.set_text("Cancelled. Nothing changed.")
+        elif code:
+            self.show_problem(err, "Switching was not set up")
+        else:
+            self.status.set_text("Saved.")
+            GLib.timeout_add(1500, self.refresh_unless_busy)  # the service needs a moment
+
+    def refresh_unless_busy(self):
+        if self.stack.get_sensitive() and not self.changed:
+            self.refresh()
+        return False
+
+    def ask_file(self, action, done, **props):
+        """done gets a list of paths. Cancelling is not an error."""
+        dialog = Gtk.FileDialog(**props)
+
+        def chosen(dialog, result):
+            try:
+                found = getattr(dialog, action + "_finish")(result)
+            except GLib.Error as e:
+                if not e.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED) and not e.matches(
+                        Gtk.dialog_error_quark(), Gtk.DialogError.CANCELLED):
+                    self.show_problem(e.message, "The file could not be opened")
+                return
+            try:
+                files = [f.get_path() for f in (found if action == "open_multiple" else [found])]
+                if None in files:
+                    raise ValueError("Horn can only use files on this computer.")
+                done(files)
+            except (OSError, ValueError) as e:
+                self.show_problem(str(e), "That did not work")
+        getattr(dialog, action)(self, None, chosen)
+
+    def export(self):
+        def save(paths):
+            Path(paths[0]).write_text(horn.export_settings())
+            self.status.set_text(f"Saved to {paths[0]}" + (". Changes that are not applied are not in it"
+                                                            if self.changed else ""))
+        self.ask_file("save", save, title="Export your settings", initial_name="horn-settings.json")
+
+    def import_(self):
+        def use(paths):
+            ids, auto, unknown = horn.import_settings(Path(paths[0]).read_text(errors="replace"))
+            self.pick(None)
+            for i in ids:
+                self.switches[i].set_active(i in self.supported)
+            auto = {k: v if self.auto[k].get_sensitive() else None for k, v in auto.items()}
+            self.show_auto(auto)
+            left = [i for i in ids if i not in self.supported] + unknown
+            text = "Press Apply to use these settings."
+            if any(auto.values()):
+                text += " For the switching, also press Save on the Automatic page."
+            self.status.set_text(text + (f" {len(left)} do not work on this PC." if left else ""))
+        self.ask_file("open", use, title="Import settings")
+
     # ----- games and startup apps -----
 
     def games_page(self):
         self.no_vsync = Gtk.CheckButton(label="No vsync (lowest delay, may tear)")
         self.pin = Gtk.CheckButton(label="Only use the fastest cores",
                                    sensitive=horn.fast_cores() is not None)
+        self.log_fps = Gtk.CheckButton(label="Record FPS", sensitive=horn.has_tool("mangohud"))
+        self.log_fps.set_tooltip_text("Needs MangoHud. In the game, left Shift+F2 starts and stops the recording. "
+                                      "Compare two of them on the page Before and after")
         self.prefer_amd = Gtk.CheckButton(label="Use the AMD graphics card", active=True)
         self.prefer_amd.set_tooltip_text("Turn this off if the AMD graphics are the small ones "
                                          "built into the processor and another card is faster.")
@@ -357,7 +489,7 @@ class Window(Gtk.ApplicationWindow):
         cards = [label("Games started through Horn get CPU and disk priority, exact timers, a "
                        "large shader cache and no screen blanking. It ends with the game and "
                        "needs no password.", "soft"),
-                 box(False, 18, self.prefer_amd, self.no_vsync, self.pin),
+                 box(False, 18, self.prefer_amd, self.no_vsync, self.pin, self.log_fps),
                  label("Games from Steam, Heroic, Lutris, Bottles and Prism Launcher", "name", margin_top=8),
                  label("Use Horn changes the run command of the game in its launcher, following the "
                        "boxes above. Then start the game there as always. Remove puts the old command "
@@ -436,6 +568,7 @@ class Window(Gtk.ApplicationWindow):
         program = ["horn"] if horn.has_tool("horn") else horn.self_command()
         return [*program, "run", *(["--no-vsync"] if self.no_vsync.get_active() else []),
                 *(["--pin"] if self.pin.get_active() else []),
+                *(["--log-fps"] if self.log_fps.get_active() else []),
                 *([] if self.prefer_amd.get_active() else ["--any-card"]), "--"]
 
     def play(self, app):
@@ -566,12 +699,22 @@ class Window(Gtk.ApplicationWindow):
         self.changes = box(True, 8)
         go = button("Compare now", self.compare, "go")
         go.set_halign(Gtk.Align.START)
+        self.fps = box(True, 8)
+        self.fps_files = {}
+        self.fps_buttons = box(False, 8, *[button(f"Recordings with tweaks {side}…", lambda s=side: self.pick_fps(s))
+                                           for side in ("off", "on")])
         self.show_speed(horn.load_comparison())
         return [label("Speed", "name"),
                 label("Horn switches your tweaks off and on 7 times and measures both. It takes up to a "
                       "minute, asks for your password, and leaves the tweaks on. Do not use the "
                       "computer meanwhile. These are delays inside the system, not FPS.", "soft"),
                 go, self.speed,
+                label("FPS in a game", "name", margin_top=12),
+                label("Install MangoHud and tick Record FPS on the Games page. Play the same scene for a minute, "
+                      "2 or 3 times with your tweaks off and as often with them on. Left Shift+F2 starts and stops a "
+                      "recording. Then choose the recordings here, all files of one side together. Turn vsync and FPS limits off, or both will look the "
+                      "same.", "soft"),
+                self.fps_buttons, self.fps,
                 label("Settings changed by Horn", "name", margin_top=12), self.changes]
 
     def compare(self):
@@ -594,6 +737,39 @@ class Window(Gtk.ApplicationWindow):
             self.show_speed(data)
             if data["problems"]:
                 self.show_problem("\n".join(data["problems"]))
+
+    def pick_fps(self, side):
+        folder = horn.fps_folder()
+        props = {"initial_folder": Gio.File.new_for_path(str(folder))} if folder.is_dir() else {}
+
+        def use(files):
+            horn.read_fps(files)  # says so now if this is not a log
+            self.fps_files[side] = files
+            self.show_fps()
+        self.ask_file("open_multiple", use, title=f"Recordings with tweaks {side}", **props)
+
+    def show_fps(self):
+        clear(self.fps)
+        for side in ("off", "on"):
+            if side in self.fps_files:
+                self.fps.append(label(f"Tweaks {side}: " + ", ".join(Path(f).name for f in self.fps_files[side]), "soft"))
+        if len(self.fps_files) < 2:
+            return
+        off, on = self.fps_files["off"], self.fps_files["on"]
+        warnings = horn.fps_warnings(off, on)
+        rows = [("", "Tweaks off", "Tweaks on", "Difference", 0)]
+        rows += [(name, f"{a:.1f}", f"{b:.1f}", f"{p:+.1f}%", p) for name, a, b, p in horn.compare_fps(off, on)]
+        grid = Gtk.Grid(column_spacing=28, row_spacing=6, hexpand=True)
+        for y, (*row, percent) in enumerate(rows):
+            for x, text in enumerate(row):
+                style = "name" if y and x in (0, 3) else "soft"
+                if x == 3 and abs(percent) >= horn.FPS_NOISE and not warnings:
+                    style = "new" if percent > 0 else "old"
+                grid.attach(label(text, style, wrap=False), x, y, 1, 1)
+        self.fps.append(self.card(grid))
+        for text in (*warnings, "1% low is the FPS in the slowest moments. Differences under "
+                     f"{horn.FPS_NOISE}% can be chance."):
+            self.fps.append(label(text, "soft"))
 
     def show_speed(self, data):
         clear(self.speed)

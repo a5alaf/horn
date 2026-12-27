@@ -9,8 +9,11 @@ import json
 import mmap
 import os
 import re
+import select
 import signal
+import socket
 import statistics
+import struct
 import subprocess
 import sys
 import time
@@ -19,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-VERSION = "1.0.6"
+VERSION = "1.0.7"
 BUGS_URL = "https://github.com/a5alaf/horn/issues/new"
 # The folder of the standalone version, which is compiled and brings its own libraries.
 BUNDLE = os.path.dirname(os.path.realpath(__file__)) if "__compiled__" in globals() else None
@@ -32,6 +35,9 @@ STATE = {  # desktop tweaks belong to one user and never need root
 }
 QUIRKS = "/etc/libinput/local-overrides.quirks"
 UNIT = "horn.service"
+AUTO_UNIT = "horn-auto.service"
+AUTO = "/var/lib/horn/auto.json"
+SOCKET = "/run/horn/game.sock"
 UNIT_DIRS = ("/usr/lib/systemd/system", "/lib/systemd/system", "/etc/systemd/system")
 DEBOUNCE = "quirk:mouse-debounce"
 QUIRK_BLOCK = """# >>> horn: mouse debounce off
@@ -468,7 +474,8 @@ def disk_scheduler():
     out = []
     for disk in real_disks():
         try:
-            if os.path.basename(disk).startswith("nvme"):
+            # Virtual disks call themselves rotational, but the host does the real scheduling.
+            if os.path.basename(disk).startswith(("nvme", "vd", "xvd")):
                 want = "none"
             else:
                 want = "bfq" if read(disk + "/queue/rotational") == "1" else "mq-deadline"
@@ -865,7 +872,8 @@ TWEAKS = [
           at_least(SYSCTL + "vm/max_map_count", 1048576)),
 
     Tweak("io-scheduler", "Storage", "Best I/O scheduler per disk",
-          "none for NVMe, mq-deadline for SATA SSDs, bfq for hard disks.", 1, disk_scheduler),
+          "none for NVMe and virtual disks, mq-deadline for SATA SSDs, bfq for hard disks.", 1,
+          disk_scheduler),
     Tweak("io-overhead", "Storage", "Less I/O bookkeeping",
           "Turns off per-request statistics and finishes requests on the core that asked. "
           "Disk graphs in system monitors stop working.", 2, disk_overhead),
@@ -942,8 +950,8 @@ TWEAKS = [
           each("/sys/module/snd_hda_intel/parameters/power_save", "0")),
 
     Tweak("bbr", "Network", "BBR congestion control",
-          "Better speed on lossy or busy links, but less between programs on this PC. The fq queue applies to interfaces brought up "
-          "afterwards.", 1,
+          "Better speed on lossy or busy links, but less between programs on this PC. The fq "
+          "queue applies to interfaces brought up afterwards.", 1,
           sysctl(net__core__default_qdisc="fq", net__ipv4__tcp_congestion_control="bbr")),
     Tweak("tcp", "Network", "Faster TCP",
           "Fast Open, no slow start after idle, MTU probing, and small packets are sent at "
@@ -1241,6 +1249,7 @@ def load(scope="system"):
                     if CHARGE in p or not p.startswith(FORGOTTEN_AT_REBOOT)}
                 for i, old in state["saved"].items()}
         state["saved"] = {i: old for i, old in kept.items() if old}
+        state.update(auto=[], paused=[], tuned={})
         state["boot"] = boot_id()
     return state
 
@@ -1278,14 +1287,28 @@ def apply(state, tweak):
     return errors
 
 
-def revert(state, tweak_id):
+def read_all(names):
+    out = {}
+    for path in names:
+        try:
+            out[path] = read(path)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return out
+
+
+def revert(state, tweak_id, respect=False):
+    """respect: a setting that no longer has Horn's value was changed by another program, such as TLP when the
+    charger went out during a game. Its value is newer than the saved one, so it stays."""
     errors = []
     left = {}
+    tuned = state.get("tuned", {}).pop(tweak_id, {}) if respect else {}
     for path, value in state["saved"].get(tweak_id, {}).items():
         if path in PAIRED and value == "0":
             continue
         try:
-            if not same(read(path), value):
+            now = read(path)
+            if not same(now, value) and (path in PAIRED or same(now, tuned.get(path, now))):
                 write(path, value)
         except FileNotFoundError:
             pass  # device was unplugged
@@ -1300,8 +1323,18 @@ def revert(state, tweak_id):
     return errors
 
 
-def change(on=(), off=(), scope="system"):
-    """Turn tweaks on and off. off=None means everything that is not in on."""
+def effective(state):
+    """What should be on now: the user's choice, then what horn-auto.service adds for the power source
+    and for a game. A later one wins over its rivals in an earlier one, which only pause."""
+    out = set(state["wanted"])
+    for layer in state.get("auto", []):
+        out = out - rivals(layer) | set(layer)
+    return out
+
+
+def change(on=(), off=(), scope="system", auto=None):
+    """Turn tweaks on and off. off=None means everything that is not in on. auto replaces what the
+    service adds and leaves the user's choice alone."""
     folder = Path(ROOT + STATE[scope]).parent
     folder.mkdir(parents=True, exist_ok=True)
     with open(folder / "lock", "w") as lock:
@@ -1312,19 +1345,198 @@ def change(on=(), off=(), scope="system"):
         if off is None:
             off = {*state["saved"], *state["wanted"]} - set(on)
         off = {*off, *rivals(on)}
-        problems = {i: revert(state, i) for i in list(state["saved"]) if i in off}
+        before = effective(state)
         wanted = {*state["wanted"], *on} - set(off)
         state["wanted"] = [t.id for t in TWEAKS if t.id in wanted]
+        if auto is not None:
+            state["auto"] = auto
+        after = effective(state)
+        gone = (before | off if auto is None else set(state["saved"])) - after
+        # A tweak that went off at a restart is not paused, so it does not come back by itself either.
+        was_paused = set(state.get("paused", []))
+        state["paused"] = sorted((was_paused | {*on} | set(state["saved"]) & before) & wanted - after)
+        problems = {i: revert(state, i, auto is not None and i not in wanted) for i in list(state["saved"]) if i in gone}
         store(state)
-        for i in on:
+        by_itself = was_paused.union(*state.get("auto", [])) - set(state["saved"])
+        todo = [t.id for t in TWEAKS if t.id in after and (t.id in on or t.id in by_itself)]
+        for i in todo:
             problems[i] = apply(state, BY_ID[i])
-        return {i: e for i, e in problems.items() if e}
+        # Read again at the end: writing one setting can change another, for example governor and energy preference.
+        state["tuned"] = {**{i: v for i, v in state.get("tuned", {}).items() if i in after},
+                          **{i: read_all(state["saved"].get(i, {})) for i in todo}}
+        new = {i: e for i, e in problems.items() if e}
+        old = {i: e for i, e in state.get("problems", {}).items() if i in after and i not in problems}
+        state["problems"] = {**old, **new}  # for the bug report
+        store(state)
+        return new
+
+
+# ---------- switching by itself: horn-auto.service ----------
+
+def layer(profile):
+    """The part of a profile that can go on and off at any moment. Services, files and the charge limit
+    stay as the user chose them."""
+    def quick(tweak):
+        found = targets(tweak) if tweak.scope == "system" and in_profile(tweak, profile) else []
+        return found and all(p.startswith(FORGOTTEN_AT_REBOOT) and CHARGE not in p for p, _ in found)
+    return [t.id for t in TWEAKS if quick(t)] if profile else []
+
+
+def plugged_in():
+    if not paths("/sys/class/power_supply/BAT*"):
+        return True  # a desktop PC. Its USB-C ports are listed as chargers that are out
+    supplies = []
+    for p in paths("/sys/class/power_supply/*/type"):
+        base = os.path.dirname(p)
+        try:
+            if read(base + "/scope") == "Device":
+                continue  # the battery of a mouse or headset
+        except OSError:
+            pass
+        supplies.append((read(p), base))
+    # Some laptops show a USB-C charger only at the port. A port that feeds a phone counts as off there.
+    chargers = [read(base + "/online") for k, base in supplies if k in ("Mains", "USB")]
+    if chargers:
+        return any(v != "0" for v in chargers)
+    return not any(k == "Battery" and read(base + "/status") == "Discharging" for k, base in supplies)
+
+
+def is_active(unit):
+    return has_tool("systemctl") and subprocess.run(
+        ["systemctl", "is-active", "--quiet", unit], capture_output=True, env=ENV).returncode == 0
+
+
+def power_manager():
+    """A program that changes the same settings when the charger goes in or out. Horn would then save that
+    program's battery values as "original" and put them back at the wrong moment."""
+    # TLP also works without its service, through a udev rule.
+    if has_tool("tlp"):
+        files = [*paths("/etc/tlp.d/*.conf"), "/etc/tlp.conf"]  # the last one wins
+        text = "\n".join(Path(ROOT + f).read_text(errors="replace") for f in files if os.path.exists(ROOT + f))
+        if (re.findall(r"(?m)^\s*TLP_ENABLE=[\"']?(\d)", text) or ["1"])[-1] != "0":
+            return "TLP"
+    for unit, name in (("tuned.service", "TuneD"), ("auto-cpufreq.service", "auto-cpufreq"),
+                       ("com.system76.PowerDaemon.service", "System76 Power")):
+        if is_active(unit):
+            return name
+    return None
+
+
+# power-profiles-daemon and the desktop switch these. Horn leaves them alone when the charger goes in or out.
+DESKTOP_POWER = {"cpu-performance", "cpu-pin-clock", "bat-cpu", "cpu-boost", "bat-turbo", "bat-gpu", "amd-panel"}
+
+
+def power_layer(profile):
+    if not profile or power_manager():
+        return []
+    skip = DESKTOP_POWER if is_active("power-profiles-daemon.service") else ()
+    return [i for i in layer(profile) if i not in skip]
+
+
+def load_auto():
+    """{"battery", "plugged", "game": profile or None, "uid": whose games count}"""
+    try:
+        data = json.loads(Path(ROOT + AUTO).read_text())
+    except (FileNotFoundError, ValueError):
+        data = {}
+    return {k: data.get(k) for k in ("battery", "plugged", "game", "uid")}
+
+
+def set_auto(battery, plugged, game):
+    """Root only. Saves the choice and starts or stops the service."""
+    if not any((battery, plugged, game)):
+        if os.path.exists(ROOT + AUTO):
+            tool("systemctl", "disable", "--now", AUTO_UNIT)
+            os.unlink(ROOT + AUTO)
+        return change(auto=[]) if load().get("auto") else {}
+    if not can_persist(AUTO_UNIT) or not has_tool("systemctl"):
+        raise ValueError("This needs systemd and an installed Horn package.")
+    if (battery or plugged) and (name := power_manager()):
+        how = "Remove it or put TLP_ENABLE=0 in /etc/tlp.conf" if name == "TLP" else f"Turn {name} off"
+        raise ValueError(f"{name} already switches settings when you plug in or unplug. Both together would "
+                         f"undo each other. {how} first, or only use the setting for games.")
+    uid = int(os.environ.get("PKEXEC_UID") or os.environ.get("SUDO_UID") or 0)
+    if game and not uid:
+        raise ValueError("Run this with sudo from your own account, so Horn knows whose games count.")
+    file = Path(ROOT + AUTO)
+    file.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(file, json.dumps({"battery": battery, "plugged": plugged, "game": game, "uid": uid}))
+    tool("systemctl", "enable", AUTO_UNIT)
+    tool("systemctl", "restart", AUTO_UNIT)
+    return {}
+
+
+def watch():
+    """The service. Horn's own user can only say "a game runs", by keeping a connection open. Which tweaks
+    that turns on was decided by root in AUTO, and nothing that arrives here is read as a command."""
+    config = load_auto()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))  # so the finally block runs
+    events = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, 15)  # NETLINK_KOBJECT_UEVENT
+    events.bind((0, 1))
+    door = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    Path(SOCKET).unlink(missing_ok=True)
+    door.bind(SOCKET)
+    os.chmod(SOCKET, 0o666)  # who may stay is checked below
+    door.listen()
+    games, waiting, now = [], [], None
+    try:
+        while True:
+            state = plugged_in(), bool(games)
+            if now and state[0] != now[0]:
+                time.sleep(1)  # a loose plug or a dock switches more than once
+                state = plugged_in(), bool(games)
+            if state != now:
+                now = state
+                power = power_layer(config["plugged" if now[0] else "battery"])
+                problems = change(auto=[power, layer(config["game"]) if games else []])
+                print("plugged in," if now[0] else "on battery,", "game running" if games else "no game", flush=True)
+                for i, errors in problems.items():
+                    print(f"{i}: {errors[0]}", flush=True)
+            for game in waiting:
+                try:
+                    game.send(b"1", socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)  # ready: the game may start
+                except OSError:
+                    pass
+            waiting = []
+            # The minute is for power changes during sleep, which can go by without an event.
+            ready = select.select([events, door, *games], [], [], 60)[0]
+            for s in ready:
+                if s is events:
+                    try:
+                        s.recv(65536)
+                    except OSError:
+                        pass  # too many at once: the state is read again anyway
+                elif s is door:
+                    game = s.accept()[0]
+                    uid = struct.unpack("3i", game.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+                    if config["game"] and uid == config["uid"] and len(games) < 50:
+                        games.append(game)
+                        waiting.append(game)
+                    else:
+                        game.close()
+                else:
+                    games.remove(s)  # the game ended. Nobody has a reason to send anything
+                    s.close()
+    finally:
+        change(auto=[])
+
+
+def tell_service():
+    """Says that a game runs, for as long as the result stays open. Waits until the tweaks are on."""
+    try:
+        line = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        line.settimeout(10)
+        line.connect(ROOT + SOCKET)
+        line.recv(1)
+        return line
+    except OSError:
+        return None  # not set up, or too slow: the game starts anyway
 
 
 # ---------- extras ----------
 
-def can_persist():
-    return any(os.path.exists(f"{d}/{UNIT}") for d in UNIT_DIRS)
+def can_persist(unit=UNIT):
+    return any(os.path.exists(f"{d}/{unit}") for d in UNIT_DIRS)
 
 
 def self_command():
@@ -1422,13 +1634,19 @@ def game_env(user_env, no_vsync=False, any_card=False):
     return env
 
 
-def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
+def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False, log_fps=False):
     """Run cmd with priority over other programs. Needs no root and ends with the game."""
     env = {**game_env(os.environ, no_vsync, any_card), **os.environ}  # what the user set wins
     if "HORN_PRELOAD" in env:  # packaging/launcher.sh kept it away from Horn itself
         env["LD_PRELOAD"] = env.pop("HORN_PRELOAD")
     for name in ("APPIMAGE", "APPDIR", "ARGV0", "OWD"):
         env.pop(name, None)  # these describe Horn, not the game
+    if log_fps and has_tool("mangohud"):
+        fps_folder().mkdir(parents=True, exist_ok=True)
+        env.setdefault("MANGOHUD_CONFIG", f"read_cfg,output_folder={fps_folder()}")
+        cmd = ["mangohud", *cmd]
+    elif log_fps:
+        print("horn: MangoHud is not installed, so there is no FPS log", file=sys.stderr)
     # Children inherit both. The default timer slack lets sleeps run 50 µs late.
     PR_SET_TIMERSLACK = 29
     ctypes.CDLL(None).prctl(PR_SET_TIMERSLACK, ctypes.c_ulong(1), 0, 0, 0)
@@ -1470,6 +1688,7 @@ def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
     for number in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(number, forward)
     signal.signal(signal.SIGINT, lambda *_: None)  # Ctrl+C reaches the game by itself
+    line = tell_service()
     try:
         for pid in own_processes(set(pause)):
             os.kill(pid, signal.SIGSTOP)
@@ -1482,6 +1701,8 @@ def run_game(cmd, no_vsync=False, pin=False, pause=(), any_card=False):
         code = child.wait()
         return code if code >= 0 else 128 - code
     finally:
+        if line:
+            line.close()
         for pid in paused:
             try:
                 os.kill(pid, signal.SIGCONT)
@@ -1675,6 +1896,141 @@ def save_comparison(data):
     replace_file(file, json.dumps(data, indent=1))
 
 
+# ---------- FPS from MangoHud logs ----------
+
+def fps_folder():
+    return Path(ROOT + STATE["user"]).with_name("fps")
+
+
+@functools.lru_cache(maxsize=32)
+def frame_times(file, changed):
+    """How long each frame took, in ms. Kept, because a long recording has many and is asked for often."""
+    times, column = [], None
+    for line in Path(file).read_text(errors="replace").splitlines():
+        cells = line.split(",")
+        if column is None:
+            column = cells.index("fps") if "fps" in cells and "frametime" in cells else None
+            continue
+        try:
+            fps = float(cells[column])
+        except (ValueError, IndexError):
+            continue  # the last line can be cut off
+        if 0 < fps < float("inf"):
+            times.append(1000 / fps)
+    if column is None:
+        raise ValueError(f"{Path(file).name} is not a MangoHud log.")
+    return times
+
+
+def read_fps(files):
+    """{"average", "low" (1% low), "seconds"} over all these MangoHud logs."""
+    times = [t for f in files for t in frame_times(f, os.stat(f).st_mtime_ns)]
+    if len(times) < 100:
+        raise ValueError("The log is too short. Record at least 30 seconds.")
+    times.sort()
+    return {"average": 1000 * len(times) / sum(times), "low": 1000 / times[len(times) * 99 // 100],
+            "seconds": sum(times) / 1000}
+
+
+FPS_NOISE = 3  # %. Even careful runs of the same scene differ this much without any change.
+
+
+def compare_fps(off, on):
+    """[(name, fps off, fps on, difference in %)]"""
+    a, b = read_fps(off), read_fps(on)
+    return [(name, a[k], b[k], 100 * (b[k] / a[k] - 1)) for k, name in (("average", "Average FPS"), ("low", "1% low"))]
+
+
+def fps_warnings(off, on):
+    out = []
+    games = {re.sub(r"_\d{4}-\d\d-\d\d_.*", "", Path(f).name) for f in (*off, *on)}
+    if len(games) > 1:
+        out.append("These logs are from different programs: " + ", ".join(sorted(games)))
+    if min(read_fps(off)["seconds"], read_fps(on)["seconds"]) < 30:
+        out.append("Less than 30 seconds were recorded, so chance plays a large part.")
+    a, b = ([read_fps([f])["average"] for f in side] for side in (off, on))
+    if min(len(a), len(b)) < 2:
+        out.append("One recording proves little: the same settings can differ a lot from run to run. Record both sides "
+                   "2 or 3 times, taking turns, and choose all files of a side together.")
+    elif max(min(a), min(b)) <= min(max(a), max(b)):
+        out.append("Recordings with the same settings differ as much as the two sides do, so this can be chance.")
+    return out
+
+
+# ---------- sharing: settings and bug reports ----------
+
+def export_settings():
+    auto = load_auto()
+    return json.dumps({"horn": VERSION, "tweaks": [*load()["wanted"], *load("user")["wanted"]],
+                       "auto": {k: auto[k] for k in ("battery", "plugged", "game")}}, indent=1) + "\n"
+
+
+def import_settings(text):
+    """(tweak ids, {"battery", "plugged", "game"}, unknown names). Only names that Horn knows get through."""
+    try:
+        data = json.loads(text)
+        ids, auto = data["tweaks"], data.get("auto") or {}
+        names = [*ids, *(auto[k] for k in ("battery", "plugged", "game") if auto.get(k) is not None)]
+        if not isinstance(ids, list) or not all(isinstance(n, str) for n in names):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        raise ValueError("This is not a file that Horn exported.") from None
+    known = {k: auto.get(k) if auto.get(k) in PROFILES else None for k in ("battery", "plugged", "game")}
+    return ([i for i in ids if i in BY_ID], known,
+            [n for n in names if n not in BY_ID and n not in PROFILES])
+
+
+def status_of(tweak, states):
+    state = states[tweak.scope]
+    if tweak.id in state["saved"]:
+        return "overridden" if drifted(tweak) else "on"
+    if tweak.id in state.get("paused", []):
+        return "paused"
+    return "already set" if is_live(tweak) else "off" if targets(tweak) else "unsupported"
+
+
+def report():
+    """For a bug report: the machine and Horn's state, without names, addresses or serial numbers."""
+    def first(file, pattern):
+        try:
+            m = re.search(pattern, Path(ROOT + file).read_text(errors="replace"), re.M)
+        except OSError:
+            m = None
+        return m[1].strip().strip('"') if m else "unknown"
+    states = {s: load(s) for s in STATE}
+    auto = load_auto()
+    cards = []
+    for c in graphics_cards():
+        driver = os.path.basename(os.path.realpath(f"{ROOT}/sys/bus/pci/devices/{c.address}/driver"))
+        cards.append(f"{c.vendor[2:]}:{c.device[2:]} ({driver}{', integrated' if c.integrated else ''})")
+    managers = [n for n in (power_manager(), "power-profiles-daemon" if is_active("power-profiles-daemon.service")
+                            else None) if n]
+    kind = "AppImage" if len(self_command()) == 1 and self_command()[0] == os.environ.get("APPIMAGE") \
+        else "standalone" if BUNDLE else "source"
+    memory = first("/proc/meminfo", r"^MemTotal:\s+(\d+)")
+    lines = [
+        f"Horn: {VERSION} ({kind})",
+        "System: " + first("/etc/os-release", r"^PRETTY_NAME=(.+)$"),
+        f"Kernel: {os.uname().release} {os.uname().machine}",
+        f"Desktop: {os.environ.get('XDG_CURRENT_DESKTOP', 'unknown')}, {os.environ.get('XDG_SESSION_TYPE', 'unknown')}",
+        "Processor: " + first("/proc/cpuinfo", r"^model name\s*:\s*(.+)$"),
+        "Graphics: " + (", ".join(cards) or "none found"),
+        f"Memory: {round(int(memory) / (1 << 20)) if memory.isdigit() else memory} GB",
+        f"Laptop: {'yes' if is_laptop() else 'no'}, {'plugged in' if plugged_in() else 'on battery'}",
+        "Other power tools: " + (", ".join(managers) or "none"),
+        "Keep after reboot: " + ("on" if persistent() else "off"),
+        "Automatic: " + (", ".join(f"{k} {auto[k]}" for k in ("battery", "plugged", "game") if auto[k]) or "off"),
+        "", "Tweaks:"]
+    shown = [(t.id, status_of(t, states)) for t in TWEAKS]
+    lines += [f"  {i}: {s}" for i, s in shown if s in ("on", "overridden", "paused")] or ["  none on"]
+    problems = [f"  {i}: {e[0]}" for s in states.values() for i, e in s.get("problems", {}).items()]
+    lines += ["", "Problems at the last change:", *(problems or ["  none"])]
+    text = "\n".join(lines)
+    text = text.replace(os.path.expanduser("~"), "~")
+    text = re.sub(r"enx[0-9a-f]{12}|([0-9a-f]{2}:){5}[0-9a-f]{2}", "[address]", text, flags=re.I)
+    return re.sub(rf"\b{re.escape(os.uname().nodename)}\b", "[name]", text) if os.uname().nodename else text
+
+
 def value_changes(saved):
     """[(setting, before, now, how many)] for one tweak. Knobs that did not change are left out,
     and the same change on many cores or devices becomes one line."""
@@ -1713,6 +2069,7 @@ def main():
     p = sub.add_parser("run", help="run a game with priority. Steam: horn run -- %%command%%")
     p.add_argument("--no-vsync", action="store_true", help="show frames at once; may tear")
     p.add_argument("--pin", action="store_true", help="use only the fastest cores")
+    p.add_argument("--log-fps", action="store_true", help="let MangoHud record FPS: left Shift+F2 starts and stops")
     p.add_argument("--any-card", action="store_true",
                    help="prefer another graphics card over the AMD one")
     p.add_argument("--pause", action="append", default=[], metavar="PROCESS",
@@ -1721,7 +2078,18 @@ def main():
     sub.add_parser("measure", help="measure wake-up latency")
     p = sub.add_parser("compare", help="measure the speed with your tweaks off and on")
     p.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
+    p = sub.add_parser("fps", help="compare MangoHud recordings: horn fps --off A.csv B.csv --on C.csv D.csv")
+    p.add_argument("--off", nargs="+", required=True, metavar="FILE", help="with your tweaks off")
+    p.add_argument("--on", nargs="+", required=True, metavar="FILE", help="with your tweaks on")
+    p = sub.add_parser("auto", help="switch profiles by itself; with no options it shows the current choice")
+    for option, text in (("--battery", "on battery"), ("--plugged", "while plugged in"), ("--game", "while a game runs")):
+        p.add_argument(option, choices=[*PROFILES, "none"], help=f"profile {text}")
+    sub.add_parser("export", help="print your settings: horn export > horn.json")
+    p = sub.add_parser("import", help="use exactly the settings from such a file")
+    p.add_argument("file")
+    sub.add_parser("report", help="print what a bug report needs, without personal data")
     sub.add_parser("boot", help=argparse.SUPPRESS)
+    sub.add_parser("watch", help=argparse.SUPPRESS)
     if BUNDLE:  # or task managers would show the name of the bundled loader
         Path("/proc/self/comm").write_text("horn")
     argv, game = sys.argv[1:], []
@@ -1754,16 +2122,33 @@ def main():
             ap.error(f"unknown tweak or profile: {name}")
 
     if args.cmd == "run":
-        sys.exit(run_game(args.game, args.no_vsync, args.pin, args.pause, args.any_card))
+        sys.exit(run_game(args.game, args.no_vsync, args.pin, args.pause, args.any_card, args.log_fps))
     if args.cmd == "measure":
         print("Late by: median %.0f µs, p99 %.0f µs, worst %.0f µs" % measure())
         return
     if args.cmd == "list":
-        saved = {**load()["saved"], **load("user")["saved"]}
+        states = {s: load(s) for s in STATE}
         for t in TWEAKS:
-            status = (("overridden" if drifted(t) else "on") if t.id in saved else "already set" if is_live(t)
-                      else "off" if targets(t) else "unsupported")
-            print(f"{t.id:16} {status:12} {list(PROFILES)[t.level - 1]:8} {t.title}")
+            print(f"{t.id:16} {status_of(t, states):12} {list(PROFILES)[t.level - 1]:8} {t.title}")
+        return
+    if args.cmd == "report":
+        print(report())
+        return
+    if args.cmd == "export":
+        print(export_settings(), end="")
+        return
+    if args.cmd == "fps":
+        try:
+            rows = compare_fps(args.off, args.on)
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        for name, off, on, percent in rows:
+            print(f"{name:12} {off:7.1f} -> {on:7.1f}  {percent:+.1f}%")
+        print(*fps_warnings(args.off, args.on), f"Differences under {FPS_NOISE}% can be chance.", sep="\n")
+        return
+    if args.cmd == "auto" and not (args.battery or args.plugged or args.game):
+        auto = load_auto()
+        print(*(f"{k}: {auto[k] or 'none'}" for k in ("battery", "plugged", "game")), sep="\n")
         return
     if args.cmd == "plan":
         for i in dict.fromkeys(ids):
@@ -1779,7 +2164,7 @@ def main():
     os.umask(0o022)  # the window runs as a normal user and must be able to read the state
     root = os.geteuid() == 0
     scope = "system" if root else "user"
-    if not root and args.cmd in ("persist", "boot", "compare"):
+    if not root and args.cmd in ("persist", "boot", "compare", "auto", "watch"):
         sys.exit("This command changes the system. Run it with sudo.")
     if args.cmd == "persist":
         if not can_persist():
@@ -1788,6 +2173,21 @@ def main():
             sys.exit("This needs systemd.")
         verb = "enable" if args.state == "on" else "disable"
         sys.exit(subprocess.run(["systemctl", verb, UNIT]).returncode)
+
+    if args.cmd == "watch":
+        return watch()
+
+    auto = None
+    if args.cmd == "auto":
+        auto = {k: None if getattr(args, k) == "none" else getattr(args, k) or load_auto()[k]
+                for k in ("battery", "plugged", "game")}
+    if args.cmd == "import":
+        try:
+            ids, auto, unknown = import_settings(Path(args.file).read_text(errors="replace"))
+        except (OSError, ValueError) as e:
+            sys.exit(str(e))
+        if unknown:
+            print("Not known to this version: " + " ".join(unknown), file=sys.stderr)
 
     if args.cmd == "compare":
         signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))  # so the tweaks go back on
@@ -1812,19 +2212,35 @@ def main():
     if other:
         print(("Desktop tweaks, run again without sudo: " if root
                else "System tweaks, run again with sudo: ") + " ".join(other), file=sys.stderr)
-        if len(other) == len(ids):
+        if len(other) == len(ids) and args.cmd != "import":  # it also turns the rest off
             sys.exit(1)
-    if args.cmd == "on":
+    if args.cmd == "reset" and root:
+        auto = dict.fromkeys(("battery", "plugged", "game"))
+    problems = {}
+    if auto and root:  # before the tweaks, so the service does not switch at the same time
+        try:
+            problems = set_auto(**auto)
+        except (OSError, ValueError) as e:
+            if args.cmd == "auto":
+                sys.exit(str(e))
+            problems = {"automatic": [str(e)]}
+    if args.cmd == "auto":
+        pass
+    elif args.cmd == "on":
         before = set(load(scope)["wanted"])
         problems = change(ids, scope=scope)
         if gone := before - set(load(scope)["wanted"]):
             print("Turned off, because they do the opposite: " + " ".join(sorted(gone)))
+        if paused := set(ids) & set(load(scope).get("paused", [])):
+            print("Paused for now, because Horn switched to another profile by itself: " + " ".join(sorted(paused)))
     elif args.cmd == "off":
         problems = change(off=ids, scope=scope)
+        if still := set(ids) & effective(load(scope)):
+            print("Still on, because Horn switches these by itself (see horn auto): " + " ".join(sorted(still)))
     elif args.cmd == "boot":
         problems = change(load()["wanted"])
     else:
-        problems = change(ids, None, scope)  # "reset" keeps no ids
+        problems.update(change(ids, None, scope))  # "reset" keeps no ids
         if args.cmd == "reset" and not root:
             import horn_launchers
             problems.update(horn_launchers.remove_all())
